@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_ASR_ROOT = PROJECT_ROOT.parent.parent / "Projects" / "kurdish-asr"
+DEFAULT_ASR_ROOT = PROJECT_ROOT.parent / "kurdish-asr"
 _REQUIRED_FILES = ("config.json", "model.bin", "vocabulary.json")
 
 

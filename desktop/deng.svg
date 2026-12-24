@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <rect width="256" height="256" rx="56" fill="#141210"/>
+  <circle cx="128" cy="128" r="104" fill="none" stroke="#F7F3EA" stroke-width="3.5"/>
+  <circle cx="128" cy="24" r="5.5" fill="#E5484D"/>
+  <text x="128" y="120" text-anchor="middle" font-family="K24 Kurdish Bold, RudawRegular, Arad, sans-serif" font-size="56" fill="#F7F3EA">دەنگ</text>
+  <text x="128" y="172" text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="21" font-weight="700" letter-spacing="7" fill="#E5484D">DENG</text>
+</svg>

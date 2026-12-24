@@ -42,6 +42,8 @@ npm start
 
 Open <http://127.0.0.1:8765>. `npm start` builds the production GUI and then starts the loopback server. The model loads in the background.
 
+For a desktop launcher, `scripts/deng-desktop.sh` starts the same loopback server when needed, opens the GUI in the default browser, and restarts the server if a newer `ct2-ckb*` checkpoint appears. `desktop/deng.desktop` is the installed entry point; it uses the icon in `desktop/deng.png`.
+
 For a production-only Python environment, install `requirements.txt` instead of `requirements-dev.txt`. There is intentionally no Vite dev-server script: the application uses the built GUI and the loopback session issued by FastAPI.
 
 ## Checkpoint selection and offline loading
@@ -49,10 +51,10 @@ For a production-only Python environment, install `requirements.txt` instead of 
 By default, Deng resolves this path relative to the project, rather than hardcoding a username:
 
 ```text
-<parent of My-projects-Vibe>/Projects/kurdish-asr
+<parent of deng>/kurdish-asr
 ```
 
-In the current layout that is `/home/jwty/Projects/kurdish-asr`.
+In the current layout that is `/home/jwty/My-projects-Vibe/kurdish-asr`.
 
 Deng examines direct children whose names start with `ct2-ckb`. A valid checkpoint contains regular, non-symlink files:
 
@@ -73,7 +75,7 @@ npm run build
 
 `--model-dir` is a trusted local CLI override, not an HTTP parameter. There is no client-supplied model or file route. The server always binds to `127.0.0.1`; there is no non-loopback host option.
 
-Save Sample writes only to `<asr-root>/my_data/` (by default `/home/jwty/Projects/kurdish-asr/my_data`). `--asr-root` changes both checkpoint discovery and this export directory; `--model-dir` does not. Clients cannot supply a destination path.
+Save Sample writes only to `<asr-root>/my_data/` (by default `/home/jwty/My-projects-Vibe/kurdish-asr/my_data`). `--asr-root` changes both checkpoint discovery and this export directory; `--model-dir` does not. Clients cannot supply a destination path.
 
 ### No Hugging Face fallback
 
