@@ -55,9 +55,17 @@ jobs:
         run: |
           mkdir -p "dist-pkg/Deng/_internal/models"
           if gh release download model-v3 --repo "${{ github.repository }}" \
-            --pattern deng-model-ct2-ckb.zip --dir /tmp --clobber; then
-            unzip -q /tmp/deng-model-ct2-ckb.zip -d /tmp/model-extract
-            find /tmp/model-extract -type d -name 'ct2-ckb*' -exec cp -r {} "dist-pkg/Deng/_internal/models/" \;
+            --pattern deng-model-ct2-ckb.zip --dir "$RUNNER_TEMP" --clobber; then
+            python - "$RUNNER_TEMP/deng-model-ct2-ckb.zip" "$RUNNER_TEMP/model-extract" "dist-pkg/Deng/_internal/models" <<'PY'
+          import shutil, sys, zipfile
+          from pathlib import Path
+          zip_path, out_dir, models_dir = map(Path, sys.argv[1:4])
+          with zipfile.ZipFile(zip_path) as zf:
+              zf.extractall(out_dir)
+          for path in out_dir.iterdir():
+              if path.is_dir() and path.name.startswith("ct2-ckb"):
+                  shutil.copytree(path, models_dir / path.name, dirs_exist_ok=True)
+          PY
           else
             echo "Model asset not published yet; app will offer first-run download."
           fi
