@@ -1,0 +1,139 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            asset: deng-windows-x64.zip
+            pack: zip
+          - os: macos-latest
+            asset: deng-macos-arm64.zip
+            pack: app
+          - os: ubuntu-latest
+            asset: deng-linux-x64.tar.gz
+            pack: tar
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Build GUI
+        run: npm ci && npm run build
+
+      - name: Install Python deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-desktop.txt
+
+      - name: Bundle with PyInstaller
+        run: pyinstaller deng.spec --noconfirm --distpath dist-pkg --workpath build
+
+      - name: Bundle ASR model when available
+        shell: bash
+        run: |
+          mkdir -p "dist-pkg/Deng/_internal/models"
+          curl -fL --retry 3 -o /tmp/model.zip \
+            "https://github.com/jwtiyar/deng/releases/download/model-v1/deng-model-ct2-ckb.zip" \
+            && unzip -q /tmp/model.zip -d /tmp/model-extract \
+            && find /tmp/model-extract -type d -name 'ct2-ckb*' -exec cp -r {} "dist-pkg/Deng/_internal/models/" \; \
+            || echo "Model asset not published yet; app will offer first-run download."
+
+      - name: Package Windows
+        if: matrix.pack == 'zip'
+        shell: pwsh
+        run: Compress-Archive -Path dist-pkg/Deng -DestinationPath "${{ matrix.asset }}"
+
+      - name: Package Linux
+        if: matrix.pack == 'tar'
+        shell: bash
+        run: |
+          cp desktop/deng.desktop dist-pkg/Deng/deng.desktop
+          cp desktop/deng.png dist-pkg/Deng/deng.png
+          cat > dist-pkg/Deng/install.sh <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          DIR="$(cd "$(dirname "$0")" && pwd)"
+          mkdir -p "$HOME/.local/opt" "$HOME/.local/bin" "$HOME/.local/share/applications"
+          rm -rf "$HOME/.local/opt/deng"
+          cp -r "$DIR/Deng" "$HOME/.local/opt/deng"
+          cat > "$HOME/.local/share/applications/deng.desktop" <<DESK
+          [Desktop Entry]
+          Type=Application
+          Name=Deng
+          Comment=Sorani Kurdish dictation
+          Exec="$HOME/.local/opt/deng/Deng"
+          Icon=$HOME/.local/opt/deng/deng.png
+          Terminal=false
+          Categories=Utility;
+          DESK
+          ln -sf "$HOME/.local/opt/deng/Deng" "$HOME/.local/bin/deng"
+          update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
+          echo "Installed. Run 'deng' or find Deng in your app launcher."
+          EOF
+          chmod +x dist-pkg/Deng/install.sh
+          tar -czf "${{ matrix.asset }}" -C dist-pkg Deng
+
+      - name: Package macOS app
+        if: matrix.pack == 'app'
+        shell: bash
+        run: |
+          APP="Deng.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp -r dist-pkg/Deng/. "$APP/Contents/MacOS/"
+          cp desktop/deng.png "$APP/Contents/Resources/deng.png"
+          cat > "$APP/Contents/Info.plist" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Deng</string>
+            <key>CFBundleDisplayName</key><string>Deng</string>
+            <key>CFBundleIdentifier</key><string>com.jwtiyar.deng</string>
+            <key>CFBundleVersion</key><string>0.1.0</string>
+            <key>CFBundleExecutable</key><string>Deng</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          chmod +x "$APP/Contents/MacOS/Deng"
+          zip -qry "${{ matrix.asset }}" "$APP"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*

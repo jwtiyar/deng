@@ -11,3 +11,5 @@ playwright-report/
 .env
 .env.*
 *.token
+build/
+*.spec.bak

@@ -46,6 +46,20 @@ For a desktop launcher, `scripts/deng-desktop.sh` starts the same loopback serve
 
 For a production-only Python environment, install `requirements.txt` instead of `requirements-dev.txt`. There is intentionally no Vite dev-server script: the application uses the built GUI and the loopback session issued by FastAPI.
 
+## Desktop app and packaging
+
+`desktop.py` opens Deng in a native PyWebView window (WebView2 on Windows, bundled QtWebEngine on Linux and macOS) instead of a browser tab. It starts the same loopback server in-process, shows a progress screen while an ASR model downloads on first run, then loads the GUI.
+
+```bash
+pip install -r requirements-desktop.txt   # pywebview + PySide6 + pyinstaller
+python desktop.py --port 8765             # native window
+python desktop.py --server                # headless loopback server
+```
+
+Frozen builds are produced by `deng.spec` (`pyinstaller deng.spec`). The bundle ships `dist/`, the server package data, and optionally `models/ct2-ckb*`; model resolution order is `--model-dir`, `DENG_ASR_ROOT`, bundled `models/`, then the per-user data dir (`~/.local/share/deng/models`, `%APPDATA%/deng/models`, `~/Library/Application Support/deng/models`). When no checkpoint exists, packaged builds download `deng-model-ct2-ckb.zip` from the `model-v1` GitHub release (`DENG_MODEL_URL` overrides the URL; `DENG_AUTO_MODEL=1` enables the same fallback for source runs).
+
+`.github/workflows/release.yml` builds Windows, macOS, and Linux artifacts on `v*` tags. Publish the model once with `scripts/package-model.sh` and `gh release upload model-v1 <zip>`; CI bundles it into installers when the asset exists and the app falls back to first-run download otherwise.
+
 ## Checkpoint selection and offline loading
 
 By default, Deng resolves this path relative to the project, rather than hardcoding a username:
@@ -185,8 +199,10 @@ Additional gates used for this project:
 ## Project layout
 
 ```text
+desktop.py     native window entry (PyWebView) and --server headless mode
 server/
   models.py    read-only checkpoint discovery
+  provision.py model lookup, first-run download, per-OS data dirs
   core.py      recording/transcription state, take authorization, and purge
   samples.py   explicit WAV + four-column metadata export with rollback
   audio.py     microphone, replay, clipboard, offline Whisper adapter

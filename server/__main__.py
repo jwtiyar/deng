@@ -13,7 +13,7 @@ from .app import create_app
 from .audio import MicrophoneRecorder, copy_text, load_whisper, play_audio
 from .confirm import ZenityConfirmer
 from .core import DengCore
-from .models import DEFAULT_ASR_ROOT, PROJECT_ROOT, resolve_checkpoint
+from .provision import default_asr_root, resource_dir
 from .samples import SampleExporter, SampleExportError
 from .security import SecuritySettings
 
@@ -21,23 +21,25 @@ from .security import SecuritySettings
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Deng standalone Sorani dictation")
     parser.add_argument("--model-dir", type=Path, help="Explicit CT2 checkpoint override")
-    parser.add_argument("--asr-root", type=Path, default=DEFAULT_ASR_ROOT)
+    parser.add_argument("--asr-root", type=Path, help="ASR checkpoint root")
     parser.add_argument("--port", type=int, default=8765)
     return parser
 
 
-def main() -> int:
-    args = _parser().parse_args()
-    if not 1024 <= args.port <= 65535:
-        raise SystemExit("Port must be between 1024 and 65535")
-    try:
-        checkpoint = resolve_checkpoint(args.model_dir, args.asr_root)
-        static_dir = PROJECT_ROOT / "dist"
-        if not (static_dir / "index.html").is_file():
-            raise SystemExit("Build the GUI first with: npm run build")
-        sample_exporter = SampleExporter(args.asr_root / "my_data")
-    except (FileNotFoundError, SampleExportError) as exc:
-        raise SystemExit(str(exc)) from exc
+def build_app(
+    model_dir: Path | None,
+    asr_root: Path | None,
+    port: int,
+    progress=None,
+):
+    """Resolve the checkpoint and build the FastAPI app + core."""
+    from .provision import ensure_checkpoint
+
+    checkpoint, root = ensure_checkpoint(model_dir, asr_root, progress=progress)
+    static_dir = resource_dir() / "dist"
+    if not (static_dir / "index.html").is_file():
+        raise SystemExit("Build the GUI first with: npm run build")
+    sample_exporter = SampleExporter(root / "my_data")
 
     core = DengCore(
         model=None,
@@ -50,8 +52,8 @@ def main() -> int:
     settings = replace(
         SecuritySettings(),
         allowed_hosts=(
-            f"127.0.0.1:{args.port}",
-            f"localhost:{args.port}",
+            f"127.0.0.1:{port}",
+            f"localhost:{port}",
             "127.0.0.1:5173",
             "localhost:5173",
         ),
@@ -64,6 +66,20 @@ def main() -> int:
         confirmer=ZenityConfirmer(),
         sample_exporter=sample_exporter,
     )
+    return app, core, checkpoint
+
+
+def main() -> int:
+    args = _parser().parse_args()
+    if not 1024 <= args.port <= 65535:
+        raise SystemExit("Port must be between 1024 and 65535")
+    try:
+        app, core, checkpoint = build_app(
+            args.model_dir, args.asr_root or default_asr_root(), args.port
+        )
+    except (FileNotFoundError, SampleExportError) as exc:
+        raise SystemExit(str(exc)) from exc
+
     print(f"Deng: http://127.0.0.1:{args.port} · model: {checkpoint.name}", flush=True)
     try:
         uvicorn.run(
