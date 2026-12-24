@@ -13,7 +13,7 @@ from .app import create_app
 from .audio import MicrophoneRecorder, copy_text, load_whisper, play_audio
 from .confirm import ZenityConfirmer
 from .core import DengCore
-from .provision import default_asr_root, resource_dir
+from .provision import default_asr_root, is_frozen, resource_dir, user_data_dir
 from .samples import SampleExporter, SampleExportError
 from .security import SecuritySettings
 
@@ -39,7 +39,10 @@ def build_app(
     static_dir = resource_dir() / "dist"
     if not (static_dir / "index.html").is_file():
         raise SystemExit("Build the GUI first with: npm run build")
-    sample_exporter = SampleExporter(root / "my_data")
+    # Frozen builds bundle the model read-only, so exports go in user data.
+    sample_root = (user_data_dir() if is_frozen() else root) / "my_data"
+    sample_root.mkdir(parents=True, exist_ok=True)
+    sample_exporter = SampleExporter(sample_root)
 
     core = DengCore(
         model=None,

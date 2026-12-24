@@ -89,7 +89,7 @@ npm run build
 
 `--model-dir` is a trusted local CLI override, not an HTTP parameter. There is no client-supplied model or file route. The server always binds to `127.0.0.1`; there is no non-loopback host option.
 
-Save Sample writes only to `<asr-root>/my_data/` (by default `/home/jwty/My-projects-Vibe/kurdish-asr/my_data`). `--asr-root` changes both checkpoint discovery and this export directory; `--model-dir` does not. Clients cannot supply a destination path.
+Save Sample writes only to `<asr-root>/my_data/` (by default `/home/jwty/My-projects-Vibe/kurdish-asr/my_data`). `--asr-root` changes both checkpoint discovery and this export directory; `--model-dir` does not. Packaged builds write to `<user-data-dir>/my_data/` instead because the bundled model directory is read-only. Clients cannot supply a destination path.
 
 ### No Hugging Face fallback
 
