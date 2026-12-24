@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Package the latest ct2-ckb checkpoint as the release model asset.
-# Upload the resulting zip to the `model-v1` release on jwtiyar/deng.
+# Upload the resulting zip to the `model-v3` release on jwtiyar/deng.
 set -euo pipefail
 
 DENG_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -21,4 +21,4 @@ echo "Packaging $CHECKPOINT"
 OUT="$(mkdir -p "$(dirname "$OUT")" && cd "$(dirname "$OUT")" && pwd)/$(basename "$OUT")"
 (cd "$(dirname "$CHECKPOINT")" && zip -qr "$OUT" "$(basename "$CHECKPOINT")")
 ls -lh "$OUT"
-echo "Upload with: gh release upload model-v1 '$OUT' --repo jwtiyar/deng"
+echo "Upload with: gh release upload model-v3 '$OUT' --repo jwtiyar/deng"

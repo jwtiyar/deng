@@ -53,7 +53,7 @@ jobs:
         run: |
           mkdir -p "dist-pkg/Deng/_internal/models"
           curl -fL --retry 3 -o /tmp/model.zip \
-            "https://github.com/jwtiyar/deng/releases/download/model-v1/deng-model-ct2-ckb.zip" \
+            "https://github.com/jwtiyar/deng/releases/download/model-v3/deng-model-ct2-ckb.zip" \
             && unzip -q /tmp/model.zip -d /tmp/model-extract \
             && find /tmp/model-extract -type d -name 'ct2-ckb*' -exec cp -r {} "dist-pkg/Deng/_internal/models/" \; \
             || echo "Model asset not published yet; app will offer first-run download."

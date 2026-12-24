@@ -13,7 +13,7 @@ from pathlib import Path
 from .models import Checkpoint, _from_directory
 
 DEFAULT_MODEL_URL = (
-    "https://github.com/jwtiyar/deng/releases/download/model-v1/"
+    "https://github.com/jwtiyar/deng/releases/download/model-v3/"
     "deng-model-ct2-ckb.zip"
 )
 
