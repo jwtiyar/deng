@@ -50,13 +50,17 @@ jobs:
 
       - name: Bundle ASR model when available
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p "dist-pkg/Deng/_internal/models"
-          curl -fL --retry 3 -o /tmp/model.zip \
-            "https://github.com/jwtiyar/deng/releases/download/model-v3/deng-model-ct2-ckb.zip" \
-            && unzip -q /tmp/model.zip -d /tmp/model-extract \
-            && find /tmp/model-extract -type d -name 'ct2-ckb*' -exec cp -r {} "dist-pkg/Deng/_internal/models/" \; \
-            || echo "Model asset not published yet; app will offer first-run download."
+          if gh release download model-v3 --repo "${{ github.repository }}" \
+            --pattern deng-model-ct2-ckb.zip --dir /tmp --clobber; then
+            unzip -q /tmp/deng-model-ct2-ckb.zip -d /tmp/model-extract
+            find /tmp/model-extract -type d -name 'ct2-ckb*' -exec cp -r {} "dist-pkg/Deng/_internal/models/" \;
+          else
+            echo "Model asset not published yet; app will offer first-run download."
+          fi
 
       - name: Package Windows
         if: matrix.pack == 'zip'
@@ -119,21 +123,13 @@ jobs:
           chmod +x "$APP/Contents/MacOS/Deng"
           zip -qry "${{ matrix.asset }}" "$APP"
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.asset }}
-          path: ${{ matrix.asset }}
-
-  release:
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-          merge-multiple: true
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: artifacts/*
+      - name: Publish release asset
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "Deng $GITHUB_REF_NAME" --generate-notes \
+            || true
+          gh release upload "$GITHUB_REF_NAME" "${{ matrix.asset }}" --repo "$GITHUB_REPOSITORY" --clobber
