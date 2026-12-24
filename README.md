@@ -58,7 +58,7 @@ python desktop.py --server                # headless loopback server
 
 Frozen builds are produced by `deng.spec` (`pyinstaller deng.spec`). The bundle ships `dist/`, the server package data, and optionally `models/ct2-ckb*`; model resolution order is `--model-dir`, `DENG_ASR_ROOT`, bundled `models/`, then the per-user data dir (`~/.local/share/deng/models`, `%APPDATA%/deng/models`, `~/Library/Application Support/deng/models`). When no checkpoint exists, packaged builds download `deng-model-ct2-ckb.zip` from the `model-v3` GitHub release (`DENG_MODEL_URL` overrides the URL; `DENG_AUTO_MODEL=1` enables the same fallback for source runs).
 
-`.github/workflows/release.yml` builds Windows, macOS, and Linux artifacts on `v*` tags. Publish the model once with `scripts/package-model.sh` and `gh release upload model-v3 <zip>`; CI bundles it into installers when the asset exists and the app falls back to first-run download otherwise.
+`.github/workflows/release.yml` builds a Windows zip, a macOS `.app` zip, and a Linux AppImage on `v*` tags. Publish the model once with `scripts/package-model.sh` and `gh release upload model-v3 <zip>`; CI bundles it into installers when the asset exists and the app falls back to first-run download otherwise.
 
 ## Checkpoint selection and offline loading
 

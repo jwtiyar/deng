@@ -21,8 +21,8 @@ jobs:
             asset: deng-macos-arm64.zip
             pack: app
           - os: ubuntu-latest
-            asset: deng-linux-x64.tar.gz
-            pack: tar
+            asset: deng-linux-x64.AppImage
+            pack: appimage
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -75,35 +75,35 @@ jobs:
         shell: pwsh
         run: Compress-Archive -Path dist-pkg/Deng -DestinationPath "${{ matrix.asset }}"
 
-      - name: Package Linux
-        if: matrix.pack == 'tar'
+      - name: Package Linux AppImage
+        if: matrix.pack == 'appimage'
         shell: bash
         run: |
-          cp desktop/deng.desktop dist-pkg/Deng/deng.desktop
-          cp desktop/deng.png dist-pkg/Deng/deng.png
-          cat > dist-pkg/Deng/install.sh <<'EOF'
-          #!/usr/bin/env bash
-          set -euo pipefail
-          DIR="$(cd "$(dirname "$0")" && pwd)"
-          mkdir -p "$HOME/.local/opt" "$HOME/.local/bin" "$HOME/.local/share/applications"
-          rm -rf "$HOME/.local/opt/deng"
-          cp -r "$DIR/Deng" "$HOME/.local/opt/deng"
-          cat > "$HOME/.local/share/applications/deng.desktop" <<DESK
+          rm -rf AppDir
+          mkdir -p AppDir
+          cp -r dist-pkg/Deng AppDir/Deng
+          cp desktop/deng.png AppDir/deng.png
+          cat > AppDir/AppRun <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/Deng/Deng" "$@"
+          EOF
+          chmod +x AppDir/AppRun
+          cat > AppDir/deng.desktop <<'EOF'
           [Desktop Entry]
           Type=Application
           Name=Deng
           Comment=Sorani Kurdish dictation
-          Exec="$HOME/.local/opt/deng/Deng"
-          Icon=$HOME/.local/opt/deng/deng.png
+          Exec=Deng
+          Icon=deng
           Terminal=false
           Categories=Utility;
-          DESK
-          ln -sf "$HOME/.local/opt/deng/Deng" "$HOME/.local/bin/deng"
-          update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
-          echo "Installed. Run 'deng' or find Deng in your app launcher."
+          Keywords=audio;speech;sorani;kurdish;asr;dictation;
           EOF
-          chmod +x dist-pkg/Deng/install.sh
-          tar -czf "${{ matrix.asset }}" -C dist-pkg Deng
+          curl -fL --retry 3 -o "$RUNNER_TEMP/appimagetool" \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x "$RUNNER_TEMP/appimagetool"
+          ARCH=x86_64 "$RUNNER_TEMP/appimagetool" --appimage-extract-and-run --no-appstream AppDir "${{ matrix.asset }}"
 
       - name: Package macOS app
         if: matrix.pack == 'app'
