@@ -1,6 +1,6 @@
 import unittest
 
-from server.text import clean_transcript
+from deng.text import clean_transcript
 
 
 class TranscriptTextTests(unittest.TestCase):

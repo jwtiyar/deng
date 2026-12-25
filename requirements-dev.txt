@@ -1,8 +1,9 @@
 -r requirements.txt
-httpcore==1.0.9
-httpx==0.29.0
+altgraph==0.17.5
 iniconfig==2.3.1
-playwright==1.66.1
 pluggy==1.7.0
 pygments==2.21.1
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.11
 pytest==9.2.0
+setuptools==84.2.1

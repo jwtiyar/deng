@@ -1,10 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=Deng
-Comment=Sorani dictation with the latest kurdish-asr checkpoint
+Comment=Sorani Kurdish dictation with the latest kurdish-asr checkpoint
 Exec=/home/jwty/My-projects-Vibe/deng/scripts/deng-desktop.sh
 Path=/home/jwty/My-projects-Vibe/deng
 Icon=deng
+StartupWMClass=deng
 Terminal=false
 StartupNotify=true
 Categories=Utility;

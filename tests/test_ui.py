@@ -1,0 +1,257 @@
+import csv
+import os
+import tempfile
+import time
+import unittest
+import wave
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import numpy as np
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import QApplication
+
+from deng.core import DengCore
+from deng.samples import SampleExporter
+from deng.ui.controller import DengController
+from deng.ui.dialogs import ClearConfirmDialog, CommandEntry, CommandPaletteDialog
+from deng.ui.theme import build_stylesheet, load_fonts
+from deng.ui.window import DengWindow
+
+RAW_SORANI = "دەم ئەسر بڕۆ برا"
+EDITED_SORANI = "دەباشە بڕۆ برا"
+
+
+class FakeModel:
+    def transcribe(self, audio, **kwargs):
+        del audio, kwargs
+        return [SimpleNamespace(text=RAW_SORANI)], None
+
+
+class FakeRecorder:
+    def start(self, *, on_level):
+        on_level(0.45)
+
+    def stop(self):
+        return np.zeros(16_000 * 2, dtype=np.float32)
+
+
+def _get_app() -> QApplication:
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    return app
+
+
+def _pump_until(app: QApplication, predicate, timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        app.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.01)
+    app.processEvents()
+    return predicate()
+
+
+class NativeUITests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = _get_app()
+        cls.fonts = load_fonts()
+        cls.app.setStyleSheet(build_stylesheet(cls.fonts))
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.export_dir = Path(self.temp.name) / "my_data"
+        self.export_dir.mkdir()
+        self.exporter = SampleExporter(self.export_dir)
+        self.played = []
+        self.core = DengCore(
+            model=FakeModel(),
+            model_name="ct2-ckb-test",
+            recorder=FakeRecorder(),
+            player=lambda audio, rate: self.played.append((audio, rate)),
+            copier=lambda text: True,
+        )
+        self.controller = DengController(core=self.core, exporter=self.exporter)
+        self.window = DengWindow(self.controller, self.fonts)
+        self.addCleanup(self._cleanup_ui)
+
+    def _cleanup_ui(self):
+        self.window.close()
+        self.controller.shutdown()
+        self.app.processEvents()
+
+    def test_loading_transitions_to_studio_page(self):
+        self.core.model = None
+        self.core._state = "loading"
+        self.controller.poll()
+        self.app.processEvents()
+        self.assertEqual(self.window.stack.currentIndex(), 0)
+
+        self.core.start(lambda: FakeModel())
+        self.controller.poll()
+        self.assertTrue(_pump_until(self.app, lambda: self.window.stack.currentIndex() == 1))
+        self.assertIn("IDLE", self.window.slug_take.text())
+
+    def test_record_review_edit_diff_copy_save_and_clear(self):
+        self.assertEqual(self.window.stack.currentIndex(), 1)
+        self.assertEqual(self.window.review_stack.currentIndex(), 0)
+
+        # Record
+        self.controller.toggle_record()
+        self.assertTrue(_pump_until(self.app, lambda: self.window._status["state"] == "recording"))
+        self.assertEqual(self.window.record_button.accessibleName(), "Stop")
+
+        # Stop -> transcribe -> review
+        self.controller.toggle_record()
+        self.assertTrue(
+            _pump_until(
+                self.app,
+                lambda: (
+                    self.window._status["state"] == "review"
+                    and self.window.raw_edit.toPlainText() == RAW_SORANI
+                ),
+            )
+        )
+        self.assertEqual(self.window.review_stack.currentIndex(), 1)
+        self.assertEqual(self.window.corrected_edit.toPlainText(), RAW_SORANI)
+        self.assertEqual(self.window.corrected_tag.text(), "matches raw")
+        self.assertFalse(bool(self.window.corrected_pane.property("edited")))
+
+        # Edit Sorani text -> live diff
+        self.window.corrected_edit.setPlainText(EDITED_SORANI)
+        self.app.processEvents()
+        self.assertTrue(bool(self.window.corrected_pane.property("edited")))
+        self.assertEqual(self.window.corrected_tag.text(), "edited")
+        self.assertIn("2 changes", self.window.diff_count.text())
+        self.assertIn("دەباشە", self.window.diff_words.text())
+
+        # Replay
+        self.controller.replay()
+        self.assertTrue(_pump_until(self.app, lambda: len(self.played) == 1 and not self.window._pending))
+
+        # Copy
+        self.window._on_copy()
+        self.app.processEvents()
+        clipboard = QGuiApplication.clipboard()
+        if clipboard is not None:
+            self.assertEqual(clipboard.text(), EDITED_SORANI)
+        self.assertEqual(self.window.slug_notice.text(), "Corrected text copied")
+
+        # Save Sample -> WAV + 4-column metadata.tsv
+        self.window._on_save()
+        self.assertTrue(_pump_until(self.app, lambda: bool(self.window._status.get("saved"))))
+        wav_path = self.export_dir / "clips" / "0001.wav"
+        tsv_path = self.export_dir / "metadata.tsv"
+        self.assertTrue(wav_path.is_file())
+        self.assertTrue(tsv_path.is_file())
+        with wave.open(str(wav_path), "rb") as wav:
+            self.assertEqual(wav.getframerate(), 16_000)
+            self.assertEqual(wav.getnchannels(), 1)
+            self.assertEqual(wav.getnframes(), 32_000)
+        with tsv_path.open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle, delimiter="\t"))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["sentence"], EDITED_SORANI)
+        self.assertEqual(rows[0]["raw_prediction"], RAW_SORANI)
+        self.assertIn("clips/0001.wav", self.window.diff_saved.text())
+        self.assertFalse(self.window.save_button.isEnabled())
+        self.assertFalse(self.window.replay_button.isEnabled())
+
+        # Clear dialog: Cancel keeps review
+        with mock.patch.object(ClearConfirmDialog, "exec", return_value=ClearConfirmDialog.DialogCode.Rejected):
+            self.window.request_clear()
+        self.app.processEvents()
+        self.assertEqual(self.window._status["state"], "review")
+
+        # Clear dialog: Accept clears and returns to idle
+        with mock.patch.object(ClearConfirmDialog, "exec", return_value=ClearConfirmDialog.DialogCode.Accepted):
+            self.window.request_clear()
+        self.assertTrue(_pump_until(self.app, lambda: self.window._status["state"] == "idle"))
+        self.assertEqual(self.window.review_stack.currentIndex(), 0)
+        self.assertEqual(self.window.raw_edit.toPlainText(), "")
+        self.assertEqual(self.window.corrected_edit.toPlainText(), "")
+
+    def test_hotwords_toggle(self):
+        self.assertFalse(self.window.hotwords_switch.isChecked())
+        self.window.hotwords_switch.click()
+        self.assertTrue(_pump_until(self.app, lambda: bool(self.window._status.get("hotwords"))))
+        self.assertTrue(self.window.hotwords_switch.isChecked())
+
+    def test_command_palette_filters_and_selects(self):
+        commands = [
+            CommandEntry("record", "Transport", "Record", "Ctrl+Shift+Space", True),
+            CommandEntry("replay", "Transport", "Replay", "Ctrl+Shift+P", False),
+            CommandEntry("hotwords", "Review", "Toggle English dev hotwords", "Ctrl+Shift+H", True),
+        ]
+        dialog = CommandPaletteDialog(commands, self.fonts, self.window)
+        dialog.search.setText("hotwords")
+        self.app.processEvents()
+        current = dialog.list_widget.currentItem()
+        self.assertIsNotNone(current)
+        self.assertEqual(current.data(Qt.ItemDataRole.UserRole), "hotwords")
+        dialog._activate_item(current)
+        self.assertEqual(dialog.selected_action, "hotwords")
+        dialog.close()
+
+    def test_window_control_buttons(self):
+        bar = self.window.title_bar
+        self.assertEqual(bar.min_button.accessibleName(), "Minimize")
+        self.assertEqual(bar.max_button.accessibleName(), "Maximize")
+        self.assertEqual(bar.close_button.accessibleName(), "Close")
+        self.assertTrue(bool(self.window.windowFlags() & Qt.WindowType.FramelessWindowHint))
+
+        emitted = []
+        bar.minimize_requested.connect(lambda: emitted.append("min"))
+        bar.toggle_maximize_requested.connect(lambda: emitted.append("max"))
+        bar.close_requested.connect(lambda: emitted.append("close"))
+
+        bar.min_button.click()
+        self.app.processEvents()
+        self.assertEqual(emitted, ["min"])
+
+        maximized = [False]
+
+        def fake_is_max():
+            return maximized[0]
+
+        def fake_show_max():
+            maximized[0] = True
+
+        def fake_show_normal():
+            maximized[0] = False
+
+        with (
+            mock.patch.object(self.window, "isMaximized", side_effect=fake_is_max),
+            mock.patch.object(self.window, "showMaximized", side_effect=fake_show_max) as do_max,
+            mock.patch.object(self.window, "showNormal", side_effect=fake_show_normal) as do_norm,
+        ):
+            bar.max_button.click()
+            self.app.processEvents()
+            self.assertEqual(emitted, ["min", "max"])
+            do_max.assert_called_once()
+            self.assertEqual(bar.max_button.accessibleName(), "Restore")
+
+            bar.max_button.click()
+            self.app.processEvents()
+            do_norm.assert_called_once()
+            self.assertEqual(bar.max_button.accessibleName(), "Maximize")
+
+        with mock.patch.object(self.controller, "shutdown") as shutdown:
+            self.window.show()
+            bar.close_button.click()
+            self.app.processEvents()
+            self.assertIn("close", emitted)
+            shutdown.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

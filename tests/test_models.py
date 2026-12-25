@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from server.models import find_latest_checkpoint, resolve_checkpoint
+from deng.models import find_latest_checkpoint, resolve_checkpoint
 
 
 class CheckpointTests(unittest.TestCase):

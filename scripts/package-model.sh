@@ -12,7 +12,7 @@ cd "$DENG_ROOT"
 CHECKPOINT="$("$PY" - "$ASR_ROOT" <<'PY'
 import sys
 from pathlib import Path
-from server.models import find_latest_checkpoint
+from deng.models import find_latest_checkpoint
 print(find_latest_checkpoint(Path(sys.argv[1])).path)
 PY
 )"

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from server.core import CoreError, DengCore, transcribe_audio
+from deng.core import CoreError, DengCore, transcribe_audio
 
 
 class FakeModel:

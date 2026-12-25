@@ -7,12 +7,12 @@ from unittest.mock import patch
 
 from tokenizers import Tokenizer
 
-from server.audio import load_whisper
+from deng.audio import load_whisper
 
 
 BUNDLED_TOKENIZER = (
     Path(__file__).resolve().parents[1]
-    / "server"
+    / "deng"
     / "assets"
     / "whisper-multilingual-tokenizer.json"
 )
