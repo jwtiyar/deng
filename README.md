@@ -1,30 +1,30 @@
-# Deng — دەنگ
+# Deng
 
-Deng is a **pure native cross-platform desktop application** (Linux, Windows, macOS) for offline Sorani Kurdish dictation. It is built with **Python + Qt 6 Widgets (`PySide6-Essentials`)** and calls **faster-whisper / CTranslate2** directly in-process — no browser, no WebView, no Chromium, no Electron, no Tauri, and no local HTTP server.
+Deng is a cross-platform desktop application for offline Sorani Kurdish dictation on Linux, Windows, and macOS. It uses Python and Qt 6 Widgets (`PySide6-Essentials`) and runs `faster-whisper` with CTranslate2 in the same process. It uses no browser, WebView, Chromium, Electron, Tauri, or local HTTP server.
 
-It reads the newest valid CTranslate2 checkpoint (`ct2-ckb*`) from the sibling `kurdish-asr` project (or the bundled/downloaded model in packaged builds). It never trains, fine-tunes, or runs LoRA.
+Deng loads the newest valid `ct2-ckb*` checkpoint from the sibling `kurdish-asr` directory, or from the bundled or downloaded model directory in packaged builds. It does not train, fine-tune, or run LoRA.
 
-**Daily dictation and fine-tuning export are separate actions.** **Copy** copies only the corrected text for daily use. **Save Sample** explicitly writes the current WAV, corrected `sentence`, and original `raw_prediction` to `my_data/` for a later fine-tuning run. Unsaved edits are never written to disk.
+Daily dictation and dataset export are separate actions. Copy places the corrected text on the clipboard. Save Sample writes the current WAV, the corrected `sentence`, and the original `raw_prediction` to `my_data/` for later fine-tuning. Unsaved edits stay in memory.
 
 ## What it does
 
-- Native Qt 6 Take Sheet window with bundled Geist, Geist Mono, and Noto Naskh Arabic fonts for crisp Sorani RTL shaping on every OS.
-- Record and stop 16 kHz mono microphone input via PortAudio (`sounddevice`).
-- Replay the current clip directly in Python.
-- Transcribe offline on CPU with `faster-whisper` (`int8`), with zero network or Hugging Face fallback.
-- Compare the read-only raw prediction against an editable RTL correction with live word diff.
-- Copy corrected text via the native Qt clipboard (Wayland, X11, Windows, macOS).
-- Save Sample with exclusive WAV creation (`clips/0001.wav`) and four-column `metadata.tsv` export protected by cross-process locking (`fcntl` on POSIX, `msvcrt` on Windows) and exact-row rollback.
-- Clear with a native confirmation dialog defaulting to Cancel, toggle English dev hotwords, and drive every action from the keyboard-accessible Command Palette (`Ctrl+K`).
+- Displays a Qt 6 Take Sheet window with bundled Geist, Geist Mono, and Noto Naskh Arabic fonts for Sorani RTL shaping on each OS.
+- Records and stops 16 kHz mono microphone input with PortAudio (`sounddevice`).
+- Replays the current clip in Python.
+- Transcribes offline on CPU with `faster-whisper` (`int8`), with no network or Hugging Face fallback.
+- Shows the read-only raw prediction beside an editable RTL correction with a live word diff.
+- Copies corrected text to the native Qt clipboard on Wayland, X11, Windows, and macOS.
+- Saves samples with exclusive WAV creation (`clips/0001.wav`) and four-column `metadata.tsv` rows guarded by cross-process locking (`fcntl` on POSIX, `msvcrt` on Windows) and exact-row rollback.
+- Prompts before clearing with a confirmation dialog that defaults to Cancel, toggles English dev hotwords, and exposes every action in the command palette (`Ctrl+K`).
 
 ```text
-Qt 6 Widgets (DengWindow) ↔ DengController (signals + worker pool) ↔ DengCore ↔ faster-whisper / PortAudio
+Qt 6 Widgets (DengWindow) -> DengController (signals and worker pool) -> DengCore -> faster-whisper and PortAudio
 ```
 
 ## Requirements
 
-- Linux (with PortAudio, e.g. `libportaudio2`), Windows, or macOS.
-- Python 3.12+ (3.14 tested locally) and `uv`.
+- Linux with PortAudio (such as `libportaudio2`), Windows, or macOS.
+- Python 3.12 or newer (3.14 tested locally) and `uv`.
 - A working microphone for live recording.
 
 ## Setup and run
@@ -38,54 +38,54 @@ uv pip install --python .venv/bin/python -r requirements-dev.txt
 
 For a runtime-only environment, install `requirements.txt` instead of `requirements-dev.txt`.
 
-On Linux, `scripts/deng-desktop.sh` launches the native Qt app directly against `../kurdish-asr` so it always picks up the newest `ct2-ckb*` checkpoint. `desktop/deng.desktop` installs into `~/.local/share/applications/deng.desktop` with the icon in `desktop/deng.png`.
+On Linux, `scripts/deng-desktop.sh` launches the Qt app against `../kurdish-asr` so it loads the newest `ct2-ckb*` checkpoint. `desktop/deng.desktop` installs to `~/.local/share/applications/deng.desktop` with the icon at `desktop/deng.png`.
 
 ## Keyboard shortcuts
 
 | Key | Action |
 |---|---|
-| `Ctrl+Shift+Space` | Record / stop |
+| `Ctrl+Shift+Space` | Record or stop |
 | `Ctrl+Shift+P` | Replay the current clip |
 | `Ctrl+Shift+C` | Copy corrected text |
-| `Ctrl+S` | Save Sample (WAV + raw and corrected text) |
+| `Ctrl+S` | Save Sample (WAV, raw text, and corrected text) |
 | `Ctrl+Shift+L` | Ask to clear the current take |
 | `Ctrl+Shift+H` | Toggle English dev hotwords |
 | `Ctrl+K` | Open the command palette |
 
 ## Checkpoint selection and offline loading
 
-By default, source checkouts resolve checkpoints from:
+By default, source checkouts look for checkpoints in:
 
 ```text
 <parent of deng>/kurdish-asr
 ```
 
-Deng inspects direct children starting with `ct2-ckb` containing regular, non-symlink `config.json`, `model.bin`, and `vocabulary.json`, selecting the newest `model.bin` mtime (tie-broken by name).
+Deng checks direct children whose names start with `ct2-ckb` and that contain regular, non-symlink `config.json`, `model.bin`, and `vocabulary.json` files. It picks the newest `model.bin` modification time and breaks ties by name.
 
-Override discovery when needed:
+You can override discovery with these flags:
 
 ```bash
 .venv/bin/python -m deng --asr-root /path/to/kurdish-asr
 .venv/bin/python -m deng --model-dir /path/to/ct2-checkpoint
 ```
 
-In packaged builds, model resolution order is: `--model-dir` → `DENG_ASR_ROOT` → bundled `models/` → per-user data dir (`~/.local/share/deng/models`, `%APPDATA%/deng/models`, `~/Library/Application Support/deng/models`). If missing, packaged builds download `deng-model-ct2-ckb.zip` from the `model-v3` GitHub release (`DENG_MODEL_URL` overrides the URL; `DENG_AUTO_MODEL=1` enables download in source runs).
+In packaged builds, model resolution checks `--model-dir`, then `DENG_ASR_ROOT`, then bundled `models/`, and then the per-user data directory (`~/.local/share/deng/models`, `%APPDATA%/deng/models`, or `~/Library/Application Support/deng/models`). If no model is found, packaged builds download `deng-model-ct2-ckb.zip` from the `model-v3` GitHub release. `DENG_MODEL_URL` overrides the download URL, and `DENG_AUTO_MODEL=1` enables downloads in source runs.
 
-**Offline tokenizer verification:** Deng sets `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` and passes `local_files_only=True` to `faster-whisper`. Older CT2 exports without `tokenizer.json` use the bundled `deng/assets/whisper-multilingual-tokenizer.json` only after verifying its complete token-to-index mapping against the checkpoint's `vocabulary.json`.
+Deng sets `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` and passes `local_files_only=True` to `faster-whisper`. Older CTranslate2 exports without `tokenizer.json` use the bundled `deng/assets/whisper-multilingual-tokenizer.json` after verifying that its token-to-index map matches the checkpoint's `vocabulary.json`.
 
-**Privacy:** the active `ct2-ckb` checkpoint may contain personal voice data merged into its weights. Do not publish private checkpoints or clips.
+The active `ct2-ckb` checkpoint may contain personal voice data merged into its weights. Do not publish private checkpoints or clips.
 
-Save Sample writes to `<asr-root>/my_data/` in source runs, and to `<user-data-dir>/my_data/` in frozen packaged builds (because bundled model dirs are read-only).
+Save Sample writes to `<asr-root>/my_data/` in source runs and to `<user-data-dir>/my_data/` in frozen packaged builds because bundled model directories are read-only.
 
 ## Packaging and releases
 
-`deng.spec` builds a lean onedir bundle containing only `PySide6-Essentials` (`QtCore`, `QtGui`, `QtWidgets`), bundled fonts, the offline tokenizer, `libportaudio.so.2` (on Linux), and the ML stack. `QtWebEngine`, `QtQml`, `QtQuick`, `QtPdf`, `pywebview`, and HTTP packages are explicitly excluded.
+`deng.spec` builds an onedir bundle with `PySide6-Essentials` (`QtCore`, `QtGui`, `QtWidgets`), bundled fonts, the offline tokenizer, `libportaudio.so.2` on Linux, and the inference dependencies. It excludes `QtWebEngine`, `QtQml`, `QtQuick`, `QtPdf`, `pywebview`, and HTTP packages.
 
 ```bash
 .venv/bin/pyinstaller deng.spec --noconfirm --distpath dist-pkg --workpath build
 ```
 
-`.github/workflows/release.yml` runs the test suite on Linux, Windows, and macOS on every `v*` tag, then builds:
+`.github/workflows/release.yml` runs the test suite on Linux, Windows, and macOS for each `v*` tag and builds:
 
 - `deng-linux-x64.AppImage`
 - `deng-macos-arm64.zip` (`Deng.app` with `.icns` icon)
@@ -108,16 +108,16 @@ deng/
   __main__.py       `python -m deng` entrypoint
   models.py         read-only ct2-ckb* checkpoint discovery
   provision.py      model resolution, download fallback, per-OS data dirs
-  core.py           thread-safe recording/transcription state and purge
-  samples.py        cross-platform WAV + metadata.tsv exporter with rollback
-  audio.py          PortAudio recorder/player and offline Whisper loader
+  core.py           thread-safe recording and transcription state
+  samples.py        cross-platform WAV and metadata.tsv exporter with rollback
+  audio.py          PortAudio recorder and player and offline Whisper loader
   text.py           Sorani Unicode normalization and dev-term cleanup
   diff.py           word diff and clock/take formatting
   assets/           bundled offline Whisper tokenizer and SIL OFL fonts
   ui/
     app.py          QApplication setup, crash log, and --smoke-test flag
     controller.py   Qt signal bridge and single-worker executor
-    window.py       native Take Sheet main window
+    window.py       Take Sheet main window
     widgets.py      StatusLamp, TapeWidget, ToggleSwitch, buttons, equalizer
     dialogs.py      CommandPaletteDialog and ClearConfirmDialog
     theme.py        palette, font loader, and QSS stylesheet
