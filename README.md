@@ -124,3 +124,7 @@ deng/
     icons.py        2x HiDPI QPainter vector icons
 tests/              core, audio, model, diff, provision, export, and Qt UI tests
 ```
+
+## License
+
+Code in this repository is licensed under [MIT](LICENSE), copyright 2026 Jutyar Ali Nariman. Bundled fonts keep their SIL Open Font License notices.
