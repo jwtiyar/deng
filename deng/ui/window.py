@@ -23,6 +23,7 @@ from ..diff import diff_words, format_take
 from .controller import DengController
 from .dialogs import ClearConfirmDialog, CommandEntry, CommandPaletteDialog
 from .icons import make_icon, make_pixmap
+from .models_dialog import ModelsDialog
 from .theme import ACCENT, DESTRUCTIVE, FG, PRIMARY, SUCCESS, FontFamilies
 from .widgets import (
     EqualizerMini,
@@ -299,6 +300,12 @@ class DengWindow(QMainWindow):
         local_lbl.setObjectName("localBadge")
         row.addWidget(local_lbl)
         row.addSpacing(6)
+
+        self.models_button = QPushButton("Models")
+        self.models_button.setObjectName("paletteButton")
+        self.models_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.models_button.clicked.connect(self.open_models_dialog)
+        row.addWidget(self.models_button)
 
         self.palette_button = QPushButton(f"Commands  {self._hints['palette']}")
         self.palette_button.setObjectName("paletteButton")
@@ -888,6 +895,7 @@ class DengWindow(QMainWindow):
                 not flags["busy"] and not flags["recording"],
             ),
             CommandEntry("clear", "Review", "Clear transcript", self._hints["clear"], flags["can_clear"]),
+            CommandEntry("models", "Models", "Manage models (CT2 / GGUF)", "", not flags["busy"] and not flags["recording"]),
         ]
         dialog = CommandPaletteDialog(commands, self._fonts, self)
         if dialog.exec() == CommandPaletteDialog.DialogCode.Accepted:
@@ -899,9 +907,29 @@ class DengWindow(QMainWindow):
                 "save": self._on_save,
                 "hotwords": self._shortcut_hotwords,
                 "clear": self.request_clear,
+                "models": self.open_models_dialog,
             }
             if action in dispatch:
                 dispatch[action]()
+
+    def open_models_dialog(self) -> None:
+        flags = self._view_flags()
+        if flags["busy"] or flags["recording"]:
+            return
+        entries, active_path = self.controller.list_available_models()
+        dialog = ModelsDialog(
+            entries=entries,
+            active_path=active_path,
+            fonts=self._fonts,
+            on_import_ct2_dir=self.controller.import_ct2_folder,
+            on_import_ct2_zip=self.controller.import_ct2_archive,
+            on_import_gguf=self.controller.import_gguf,
+            on_use=self.controller.switch_model,
+            on_delete=self.controller.delete_model,
+            on_refresh=self.controller.list_available_models,
+            parent=self,
+        )
+        dialog.exec()
 
     def toggle_maximize(self) -> None:
         if self.isMaximized():

@@ -12,8 +12,25 @@ from PySide6.QtGui import QGuiApplication
 
 from ..audio import MicrophoneRecorder, load_whisper, play_audio
 from ..core import CoreError, DengCore
-from ..provision import ensure_checkpoint, sample_data_dir
+from ..gguf import GgufWhisperAdapter
+from ..model_store import (
+    ModelEntry,
+    delete_managed_model,
+    import_ct2_dir,
+    import_ct2_zip,
+    import_gguf_file,
+    list_models,
+    load_active_model,
+    save_active_model,
+)
+from ..provision import ensure_checkpoint, sample_data_dir, user_data_dir, user_models_dir
 from ..samples import SampleExporter, SampleExportError
+
+
+def _load_model_entry(entry: ModelEntry) -> Any:
+    if entry.format == "gguf":
+        return GgufWhisperAdapter(entry.path)
+    return load_whisper(entry.path)
 
 
 class DengController(QObject):
@@ -43,6 +60,7 @@ class DengController(QObject):
         self.exporter: SampleExporter | None = exporter
         self._model_dir: Path | None = None
         self._asr_root: Path | None = None
+        self._active_model: ModelEntry | None = None
         self._pending = ""
         self._last_take_id = -1
         self._shutting_down = False
@@ -81,28 +99,43 @@ class DengController(QObject):
 
         def run() -> None:
             try:
-                checkpoint, root = ensure_checkpoint(
-                    model_dir,
-                    asr_root,
-                    progress=lambda frac, msg: self.bootstrap_progress.emit(frac, msg),
-                )
+                saved_entry = None if model_dir is not None else load_active_model(user_data_dir())
+                if saved_entry is not None:
+                    entry = saved_entry
+                    root = asr_root or saved_entry.path.parent
+                else:
+                    checkpoint, root = ensure_checkpoint(
+                        model_dir,
+                        asr_root,
+                        progress=lambda frac, msg: self.bootstrap_progress.emit(frac, msg),
+                    )
+                    entry = ModelEntry(
+                        name=checkpoint.name,
+                        format="ct2",
+                        path=checkpoint.path,
+                        size_bytes=0,
+                        managed=False,
+                    )
                 if self._shutting_down:
                     return
+                self._active_model = entry
+                if self._asr_root is None:
+                    self._asr_root = root
                 export_dir = sample_data_dir(root)
                 export_dir.mkdir(parents=True, exist_ok=True)
                 exporter = SampleExporter(export_dir)
                 core = DengCore(
                     model=None,
-                    model_name=checkpoint.name,
+                    model_name=entry.name,
                     recorder=MicrophoneRecorder(),
                     player=play_audio,
                     copier=self._thread_safe_copy,
                 )
-                core.start(lambda: load_whisper(checkpoint.path))
+                core.start(lambda: _load_model_entry(entry))
                 if self._shutting_down:
                     core.close()
                     return
-                self._bootstrap_ready.emit(core, exporter, checkpoint.name)
+                self._bootstrap_ready.emit(core, exporter, entry.name)
             except Exception as exc:
                 if not self._shutting_down:
                     self.bootstrap_failed.emit(f"{type(exc).__name__}: {exc}")
@@ -252,6 +285,33 @@ class DengController(QObject):
         token = core.action_token()
         core.set_hotwords(bool(enabled), token)
         return "English dev hotwords enabled" if enabled else "Pure Sorani mode"
+
+    def list_available_models(self) -> tuple[list[ModelEntry], Path | None]:
+        active_path = self._active_model.path if self._active_model is not None else None
+        return list_models(user_models_dir(), self._asr_root), active_path
+
+    def import_ct2_folder(self, src: Path) -> ModelEntry:
+        return import_ct2_dir(src, user_models_dir())
+
+    def import_ct2_archive(self, src: Path) -> ModelEntry:
+        return import_ct2_zip(src, user_models_dir())
+
+    def import_gguf(self, src: Path) -> ModelEntry:
+        return import_gguf_file(src, user_models_dir())
+
+    def delete_model(self, entry: ModelEntry) -> None:
+        active_path = self._active_model.path if self._active_model is not None else None
+        delete_managed_model(entry, user_models_dir(), active_path=active_path)
+
+    def switch_model(self, entry: ModelEntry) -> None:
+        core = self.core
+        if core is None:
+            raise RuntimeError("Deng is not ready yet.")
+        self._active_model = entry
+        save_active_model(user_data_dir(), entry)
+        core.model_name = entry.name
+        core.start(lambda: _load_model_entry(entry))
+        self.poll()
 
     def copy_text(self, text: str) -> None:
         if not text.strip():
