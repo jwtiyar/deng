@@ -12,6 +12,7 @@ from typing import Any
 
 import numpy as np
 
+from .model_store import ModelStoreError
 from .text import clean_transcript
 
 SAMPLE_RATE = 16_000
@@ -166,6 +167,14 @@ class DengCore:
         def load() -> None:
             try:
                 model = loader()
+            except ModelStoreError as exc:
+                with self._condition:
+                    self.model = None
+                    self._state = "error"
+                    self._notice = "Model unavailable"
+                    self._error = exc.message
+                    self._condition.notify_all()
+                return
             except Exception:
                 with self._condition:
                     self.model = None
