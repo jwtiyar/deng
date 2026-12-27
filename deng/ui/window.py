@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QSignalBlocker, Qt
-from PySide6.QtGui import QFont, QKeySequence, QShortcut, QTextOption
+from PySide6.QtGui import QFont, QKeySequence, QShortcut, QTextCursor, QTextOption
 from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
@@ -666,6 +666,9 @@ class DengWindow(QMainWindow):
             self.raw_edit.setPlainText(raw_prediction)
         with QSignalBlocker(self.corrected_edit):
             self.corrected_edit.setPlainText(raw_prediction)
+            cursor = self.corrected_edit.textCursor()
+            cursor.movePosition(QTextCursor.MoveOperation.End)
+            self.corrected_edit.setTextCursor(cursor)
         self._refresh()
 
     def _on_feedback_changed(self, text: str) -> None:

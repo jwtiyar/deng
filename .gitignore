@@ -10,3 +10,5 @@ test-results/
 build/
 dist-pkg/
 *.spec.bak
+.codegraph/
+graphify-out/
