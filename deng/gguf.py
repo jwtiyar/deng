@@ -42,6 +42,15 @@ def find_transcribe_cli() -> Path | None:
     return None
 
 
+def extract_transcript_text(stdout: str) -> str:
+    """Extract only the spoken transcript from transcribe-cli stdout."""
+    for line in stdout.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("text:"):
+            return stripped[5:].strip()
+    return stdout.strip()
+
+
 def _write_pcm16_wav(path: Path, audio: np.ndarray, sample_rate: int = 16_000) -> None:
     clipped = np.clip(np.asarray(audio, dtype=np.float32).reshape(-1), -1.0, 1.0)
     pcm16 = (clipped * 32767.0).astype("<i2")
@@ -103,5 +112,5 @@ class GgufWhisperAdapter:
             detail = (proc.stderr or proc.stdout).strip().splitlines()
             msg = detail[-1] if detail else f"exit code {proc.returncode}"
             raise RuntimeError(f"transcribe-cli failed: {msg}")
-        text = proc.stdout.strip()
+        text = extract_transcript_text(proc.stdout)
         return ([GgufSegment(text=text)] if text else []), {"backend": "transcribe.cpp"}

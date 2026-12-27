@@ -142,7 +142,11 @@ class ModelStoreTests(unittest.TestCase):
                 seen_args.extend(cmd)
                 wav_path = Path(cmd[-1])
                 self.assertTrue(wav_path.is_file())
-                return mock.Mock(returncode=0, stdout="سڵاو\n", stderr="")
+                return mock.Mock(
+                    returncode=0,
+                    stdout="model: m.gguf -> ok\nrun: ok\ntext: سڵاو\n  realtime: 4x\n",
+                    stderr="",
+                )
 
             adapter = GgufWhisperAdapter(gguf, cli_path=fake_cli)
             with mock.patch("deng.gguf.subprocess.run", side_effect=fake_run):
