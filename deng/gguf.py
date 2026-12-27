@@ -13,7 +13,7 @@ from typing import Any
 
 import numpy as np
 
-from .model_store import validate_gguf_file
+from .model_store import ModelStoreError, validate_gguf_file
 from .provision import resource_dir
 
 
@@ -59,7 +59,7 @@ class GgufWhisperAdapter:
         self.model_path = validate_gguf_file(model_path)
         resolved_cli = cli_path if cli_path is not None else find_transcribe_cli()
         if resolved_cli is None:
-            raise RuntimeError(
+            raise ModelStoreError(
                 "GGUF runtime (transcribe-cli) was not found. "
                 "Install transcribe-cli on PATH or set DENG_TRANSCRIBE_CLI."
             )

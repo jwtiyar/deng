@@ -710,8 +710,9 @@ class DengWindow(QMainWindow):
         busy = bool(self._pending) or state in ("transcribing", "loading")
         recording = state == "recording"
         saved = bool(self._status.get("saved"))
-        model_error = state == "error" and str(self._status.get("error") or "").startswith(
-            "Model could not"
+        model_error = state == "error" and (
+            str(self._status.get("notice") or "") == "Model unavailable"
+            or str(self._status.get("error") or "").startswith("Model could not")
         )
         return {
             "busy": busy,
