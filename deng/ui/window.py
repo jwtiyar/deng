@@ -349,7 +349,11 @@ class DengWindow(QMainWindow):
         self.record_button.clicked.connect(self._on_toggle_record)
         layout.addWidget(self.record_button)
 
-        grid = QGridLayout()
+        grid_wrap = QWidget()
+        grid_wrap.setFixedHeight(160)
+        grid_wrap.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        grid = QGridLayout(grid_wrap)
+        grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(6)
 
@@ -377,7 +381,7 @@ class DengWindow(QMainWindow):
         self.clear_button.clicked.connect(self.request_clear)
         grid.addWidget(self.clear_button, 2, 0, 1, 2)
 
-        layout.addLayout(grid)
+        layout.addWidget(grid_wrap)
 
         hw_row = QHBoxLayout()
         hw_row.setContentsMargins(2, 6, 2, 2)
