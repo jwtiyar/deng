@@ -62,6 +62,51 @@ class ProvisionTests(unittest.TestCase):
             self.assertEqual(resolved, root)
             dl.assert_not_called()
 
+    def test_default_asr_root_falls_back_to_user_models_dir_when_sibling_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            missing_sibling = base / "kurdish-asr"
+            user_models = base / "user-models"
+            with (
+                mock.patch.object(provision, "is_frozen", return_value=False),
+                mock.patch.object(provision, "user_models_dir", return_value=user_models),
+                mock.patch("deng.models.DEFAULT_ASR_ROOT", missing_sibling),
+                mock.patch.dict("os.environ", {}, clear=True),
+            ):
+                self.assertEqual(provision.default_asr_root(), user_models)
+
+    def test_default_asr_root_prefers_valid_sibling_in_source_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            sibling = base / "kurdish-asr"
+            _make_model_dir(sibling, "ct2-ckb")
+            user_models = base / "user-models"
+            with (
+                mock.patch.object(provision, "is_frozen", return_value=False),
+                mock.patch.object(provision, "user_models_dir", return_value=user_models),
+                mock.patch("deng.models.DEFAULT_ASR_ROOT", sibling),
+                mock.patch.dict("os.environ", {}, clear=True),
+            ):
+                self.assertEqual(provision.default_asr_root(), sibling)
+
+    def test_ensure_checkpoint_downloads_to_user_models_dir_on_source_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            missing_sibling = base / "kurdish-asr"
+            user_models = base / "user-models"
+            fake_ckpt = mock.Mock()
+            with (
+                mock.patch.object(provision, "is_frozen", return_value=False),
+                mock.patch.object(provision, "user_models_dir", return_value=user_models),
+                mock.patch("deng.models.DEFAULT_ASR_ROOT", missing_sibling),
+                mock.patch.object(provision, "download_model", return_value=fake_ckpt) as dl,
+                mock.patch.dict("os.environ", {}, clear=True),
+            ):
+                ckpt, resolved = provision.ensure_checkpoint(None, None)
+            self.assertIs(ckpt, fake_ckpt)
+            self.assertEqual(resolved, user_models)
+            dl.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
