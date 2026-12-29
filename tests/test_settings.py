@@ -86,6 +86,10 @@ class TestSettings(unittest.TestCase):
             self.assertEqual(validated, (real_parent / "clips").resolve())
             self.assertNotEqual(validated, linked_parent / "clips")
 
+    @unittest.skipIf(
+        os.name == "nt",
+        "Windows realpath cannot resolve ancestor symlinks for not-yet-existing paths",
+    )
     def test_canonicalization_applies_dotdot_after_ancestor_link(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
