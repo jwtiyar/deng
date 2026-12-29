@@ -25,6 +25,13 @@ from ..model_store import (
 )
 from ..provision import ensure_checkpoint, sample_data_dir, user_data_dir, user_models_dir
 from ..samples import SampleExporter, SampleExportError
+from ..settings import (
+    AppSettings,
+    effective_sample_dir,
+    load_settings,
+    save_settings,
+    validate_sample_dir,
+)
 
 
 def _load_model_entry(entry: ModelEntry) -> Any:
@@ -121,7 +128,9 @@ class DengController(QObject):
                 self._active_model = entry
                 if self._asr_root is None:
                     self._asr_root = root
-                export_dir = sample_data_dir(root)
+                settings = load_settings(user_data_dir())
+                default_export = sample_data_dir(root)
+                export_dir = effective_sample_dir(settings, default_export)
                 export_dir.mkdir(parents=True, exist_ok=True)
                 exporter = SampleExporter(export_dir)
                 core = DengCore(
@@ -323,6 +332,28 @@ class DengController(QObject):
         clipboard.setText(text)
         self.error_occurred.emit("")
         self.feedback_changed.emit("Corrected text copied")
+
+    def sample_dir_paths(self) -> tuple[Path, Path]:
+        default_dir = sample_data_dir(self._asr_root or user_data_dir())
+        if self.exporter is not None:
+            return self.exporter.data_dir, default_dir
+        settings = load_settings(user_data_dir())
+        return effective_sample_dir(settings, default_dir), default_dir
+
+    def set_sample_dir(self, path: Path) -> Path:
+        validated = validate_sample_dir(path)
+        save_settings(user_data_dir(), AppSettings(sample_dir=str(validated), share_samples_opt_in=False))
+        self.exporter = SampleExporter(validated)
+        self.feedback_changed.emit(f"Sample folder updated: {validated}")
+        return validated
+
+    def reset_sample_dir(self) -> Path:
+        default_dir = sample_data_dir(self._asr_root or user_data_dir())
+        default_dir.mkdir(parents=True, exist_ok=True)
+        save_settings(user_data_dir(), AppSettings(sample_dir=None, share_samples_opt_in=False))
+        self.exporter = SampleExporter(default_dir)
+        self.feedback_changed.emit(f"Sample folder reset: {default_dir}")
+        return default_dir
 
     def shutdown(self) -> None:
         if self._shutting_down:

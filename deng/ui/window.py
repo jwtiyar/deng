@@ -26,6 +26,7 @@ from .controller import DengController
 from .dialogs import ClearConfirmDialog, CommandEntry, CommandPaletteDialog
 from .icons import make_icon, make_pixmap
 from .models_dialog import ModelsDialog
+from .settings_dialog import SettingsDialog
 from .theme import ACCENT, DESTRUCTIVE, FG, PRIMARY, SUCCESS, FontFamilies
 from .widgets import (
     EqualizerMini,
@@ -311,6 +312,12 @@ class DengWindow(QMainWindow):
         self.models_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.models_button.clicked.connect(self.open_models_dialog)
         row.addWidget(self.models_button)
+
+        self.settings_button = QPushButton("Settings")
+        self.settings_button.setObjectName("paletteButton")
+        self.settings_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.settings_button.clicked.connect(self.open_settings_dialog)
+        row.addWidget(self.settings_button)
 
         self.palette_button = QPushButton(f"Commands  {self._hints['palette']}")
         self.palette_button.setObjectName("paletteButton")
@@ -915,6 +922,7 @@ class DengWindow(QMainWindow):
             ),
             CommandEntry("clear", "Review", "Clear transcript", self._hints["clear"], flags["can_clear"]),
             CommandEntry("models", "Models", "Manage models (CT2 / GGUF)", "", not flags["busy"] and not flags["recording"]),
+            CommandEntry("settings", "Settings", "Sample folder and sharing preferences", "", not flags["busy"] and not flags["recording"]),
         ]
         dialog = CommandPaletteDialog(commands, self._fonts, self)
         if dialog.exec() == CommandPaletteDialog.DialogCode.Accepted:
@@ -927,9 +935,25 @@ class DengWindow(QMainWindow):
                 "hotwords": self._shortcut_hotwords,
                 "clear": self.request_clear,
                 "models": self.open_models_dialog,
+                "settings": self.open_settings_dialog,
             }
             if action in dispatch:
                 dispatch[action]()
+
+    def open_settings_dialog(self) -> None:
+        flags = self._view_flags()
+        if flags["busy"] or flags["recording"]:
+            return
+        current_dir, default_dir = self.controller.sample_dir_paths()
+        dialog = SettingsDialog(
+            current_sample_dir=current_dir,
+            default_sample_dir=default_dir,
+            fonts=self._fonts,
+            on_save_sample_dir=self.controller.set_sample_dir,
+            on_reset_sample_dir=self.controller.reset_sample_dir,
+            parent=self,
+        )
+        dialog.exec()
 
     def open_models_dialog(self) -> None:
         flags = self._view_flags()
