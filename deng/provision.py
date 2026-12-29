@@ -65,8 +65,9 @@ def has_checkpoint(root: Path) -> bool:
 def default_asr_root() -> Path:
     """Pick the checkpoint root for this install.
 
-    Frozen builds prefer the bundled model, then the per-user models dir
-    (the download target). Source checkouts keep using ../kurdish-asr.
+    Frozen builds prefer the bundled model, then the per-user models dir.
+    Source checkouts prefer ../kurdish-asr when it contains a checkpoint,
+    otherwise fall back to the per-user models dir (the download target).
     """
     env_root = os.environ.get("DENG_ASR_ROOT")
     if env_root:
@@ -78,7 +79,9 @@ def default_asr_root() -> Path:
         return user_models_dir()
     from .models import DEFAULT_ASR_ROOT
 
-    return DEFAULT_ASR_ROOT
+    if has_checkpoint(DEFAULT_ASR_ROOT):
+        return DEFAULT_ASR_ROOT
+    return user_models_dir()
 
 
 def _report(progress: float, message: str) -> None:
@@ -174,8 +177,11 @@ def ensure_checkpoint(
         return resolve_checkpoint(None, root), root
     except FileNotFoundError:
         url = os.environ.get("DENG_MODEL_URL", url)
-        if is_frozen() or os.environ.get("DENG_AUTO_MODEL") or os.environ.get(
-            "DENG_MODEL_URL"
+        if (
+            is_frozen()
+            or os.environ.get("DENG_AUTO_MODEL")
+            or os.environ.get("DENG_MODEL_URL")
+            or (asr_root is None and root == user_models_dir())
         ):
             checkpoint = download_model(root, url, progress)
             return checkpoint, root
