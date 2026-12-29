@@ -20,7 +20,7 @@ def _from_directory(path: Path, root: Path | None = None) -> Checkpoint | None:
         if path.is_symlink() or not path.is_dir():
             return None
         resolved = path.resolve(strict=True)
-        if root is not None and resolved.parent != root:
+        if root is not None and resolved.parent != root.resolve(strict=True):
             return None
         for filename in _REQUIRED_FILES:
             candidate = resolved / filename

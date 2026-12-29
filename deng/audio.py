@@ -11,10 +11,15 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import sounddevice as sd
 
 from .core import MAX_SAMPLES, SAMPLE_RATE
 from .provision import resource_dir
+
+
+def _sounddevice():
+    import sounddevice as sd
+
+    return sd
 
 
 def _bundled_tokenizer_path() -> Path:
@@ -52,6 +57,7 @@ class MicrophoneRecorder:
             self._chunks = []
             self._samples = 0
             self._on_level = on_level
+        sd = _sounddevice()
         sd.stop()
         self._stream = sd.InputStream(
             samplerate=SAMPLE_RATE,
@@ -78,6 +84,7 @@ class MicrophoneRecorder:
 
 
 def play_audio(audio: np.ndarray, sample_rate: int) -> None:
+    sd = _sounddevice()
     sd.stop()
     sd.play(audio, sample_rate)
     sd.wait()

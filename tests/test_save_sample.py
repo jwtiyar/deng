@@ -67,6 +67,7 @@ class SampleExporterTests(unittest.TestCase):
         (self.root / "metadata.tsv").write_text(
             "path\tsentence\tduration_s\traw_prediction\n",
             encoding="utf-8",
+            newline="\n",
         )
         exporter = samples_module.SampleExporter(self.root)
 
