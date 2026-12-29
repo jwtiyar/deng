@@ -20,10 +20,22 @@ class WorkflowSecurityTests(unittest.TestCase):
     def test_both_patches_are_scanned_before_upload(self) -> None:
         text = WORKFLOW.read_text(encoding="utf-8")
         upload = text.index("agentrun files create")
-        full_scan = text.index("bash scripts/scan-patch-secrets.sh /tmp/changes.full.patch")
-        filtered_scan = text.index("bash scripts/scan-patch-secrets.sh /tmp/changes.patch")
+        full_scan = text.index("bash /tmp/scan-patch-secrets.sh /tmp/changes.full.patch")
+        filtered_scan = text.index("bash /tmp/scan-patch-secrets.sh /tmp/changes.patch")
         self.assertLess(full_scan, upload)
         self.assertLess(filtered_scan, upload)
+
+    def test_scanner_runs_from_base_revision_without_credentials(self) -> None:
+        text = WORKFLOW.read_text(encoding="utf-8")
+        # The scanner must come from the trusted base revision, never the PR
+        # checkout, and the credential-bearing env vars must not reach it.
+        self.assertIn('git show "${BASE_SHA}:scripts/scan-patch-secrets.sh"', text)
+        self.assertIn("env -u AGENTRUN_API_KEY -u GH_TOKEN bash /tmp/scan-patch-secrets.sh", text)
+
+    def test_agentrun_payload_excludes_pr_title(self) -> None:
+        text = WORKFLOW.read_text(encoding="utf-8")
+        self.assertNotIn("--arg pr_title", text)
+        self.assertNotIn("PR title (untrusted)", text)
 
     def test_workflow_does_not_use_partial_regex_redaction(self) -> None:
         text = WORKFLOW.read_text(encoding="utf-8")

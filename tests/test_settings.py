@@ -22,6 +22,7 @@ from deng.settings import (
     AppSettings,
     SettingsError,
     _is_link_or_reparse,
+    canonical_sample_dir,
     effective_sample_dir,
     load_settings,
     save_settings,
@@ -84,6 +85,20 @@ class TestSettings(unittest.TestCase):
             validated = validate_sample_dir(linked_parent / "clips")
             self.assertEqual(validated, (real_parent / "clips").resolve())
             self.assertNotEqual(validated, linked_parent / "clips")
+
+    def test_canonicalization_applies_dotdot_after_ancestor_link(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            outer = base / "outer"
+            outer.mkdir()
+            target = base / "target"
+            target.mkdir()
+            (outer / "link").symlink_to(target, target_is_directory=True)
+
+            # Kernel order: 'link/..' applies to link's target, so the path
+            # lands beside the target, not beside the link.
+            canonical = canonical_sample_dir(outer / "link" / ".." / "clips")
+            self.assertEqual(canonical, base / "clips")
 
     def test_unknown_home_uses_settings_error_boundary(self) -> None:
         with mock.patch.object(Path, "expanduser", side_effect=RuntimeError("unknown user")):
