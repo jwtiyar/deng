@@ -135,7 +135,7 @@ class SampleExporter:
             raise
 
     @staticmethod
-    def _open_lock(root_fd: int) -> int:
+    def _open_lock(root_fd: int, *, blocking: bool = True) -> int:
         # Create-then-open: O_NOFOLLOW | O_CREAT on a missing file fails with
         # ENOENT on macOS, and O_EXCL keeps the create phase symlink-safe.
         try:
@@ -154,7 +154,8 @@ class SampleExporter:
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise SampleExportError(_SAVE_ERROR)
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+            fcntl.flock(fd, flags)
             return fd
         except Exception:
             os.close(fd)
@@ -399,7 +400,7 @@ class SampleExporter:
         return child
 
     @contextmanager
-    def _win_lock(self, root: Path) -> Iterator[Path]:
+    def _win_lock(self, root: Path, *, blocking: bool = True) -> Iterator[Path]:
         lock_path = root / _LOCK_NAME
         if lock_path.exists() or lock_path.is_symlink():
             info = os.lstat(lock_path)
@@ -410,7 +411,7 @@ class SampleExporter:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):
                 raise SampleExportError(_SAVE_ERROR)
-            _lock_windows_fd(fd)
+            _lock_windows_fd(fd, timeout_s=10.0 if blocking else 0.0)
             try:
                 yield root
             finally:
@@ -700,6 +701,232 @@ class SampleExporter:
                                     if removed_only_row:
                                         self._unlink_new_metadata(root_fd, metadata, result)
                                     self._remove_wav(clips_fd, result)
+                        finally:
+                            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except SampleExportError:
+            raise
+        except Exception as exc:
+            raise SampleExportError(_SAVE_ERROR) from exc
+
+    @staticmethod
+    def _verify_wav(clips_fd: int, result: SampleSave) -> None:
+        info = os.stat(result.filename, dir_fd=clips_fd, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or _identity(info) != result._wav_identity:
+            raise SampleExportError(_SAVE_ERROR)
+
+    @staticmethod
+    def _verify_win_wav(clips_dir: Path, result: SampleSave) -> None:
+        info = os.lstat(clips_dir / result.filename)
+        if (
+            _is_link_or_reparse(info)
+            or not stat.S_ISREG(info.st_mode)
+            or _identity(info) != result._wav_identity
+        ):
+            raise SampleExportError(_SAVE_ERROR)
+
+    @staticmethod
+    def _write_all(fd: int, data: bytes) -> None:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view) :]
+
+    def _override_row(
+        self, metadata: BinaryIO, result: SampleSave, sentence: str
+    ) -> tuple[bytes | None, bytes, int, tuple[int, int], str]:
+        """Validate the saved row and build the replacement file content.
+
+        The row is matched by relative path and exact content digest rather
+        than whole-file identity, so handles stay usable across the atomic
+        metadata replacements that every override commit performs. The
+        source digest of the file as read is returned so the commit can
+        reject any external change made in the meantime.
+        """
+        _, total, identity = self._inspect_metadata(metadata)
+        metadata.seek(0)
+        lines = metadata.readlines()
+        source_digest = hashlib.sha256(b"".join(lines)).hexdigest()
+        matches = [
+            index
+            for index, line in enumerate(lines[1:], start=1)
+            if line.split(b"\t", 1)[0].decode("utf-8") == result.relative_path
+            and hashlib.sha256(line).hexdigest() == result._row_digest
+        ]
+        if len(matches) != 1:
+            raise SampleExportError(_SAVE_ERROR)
+        index = matches[0]
+        columns = lines[index][:-1].decode("utf-8").split("\t")
+        if len(columns) != 4:
+            raise SampleExportError(_SAVE_ERROR)
+        normalized = self._validated_text(sentence, columns[3])
+        if normalized == columns[1]:
+            return None, lines[index], total, identity, source_digest
+        row = (f"{columns[0]}\t{normalized}\t{columns[2]}\t{columns[3]}\n").encode(
+            "utf-8"
+        )
+        content = b"".join(lines[:index]) + row + b"".join(lines[index + 1 :])
+        return content, row, total, identity, source_digest
+
+    @staticmethod
+    def _override_result(
+        result: SampleSave,
+        content: bytes | None,
+        row: bytes,
+        identity: tuple[int, int],
+        total: int,
+    ) -> SampleSave:
+        return SampleSave(
+            filename=result.filename,
+            relative_path=result.relative_path,
+            duration_s=result.duration_s,
+            total=total,
+            _metadata_existed=True,
+            _original_size=len(content) if content is not None else result._original_size,
+            _metadata_identity=identity,
+            _wav_identity=result._wav_identity,
+            _row_digest=hashlib.sha256(row).hexdigest(),
+        )
+
+    def _revalidate_metadata_posix(self, root_fd: int, source_digest: str) -> None:
+        """Reject the commit when metadata.tsv changed after it was read."""
+        metadata_fd, _ = self._open_metadata(root_fd, create=False)
+        try:
+            handle = os.fdopen(metadata_fd, "rb")
+        except BaseException:
+            os.close(metadata_fd)
+            raise
+        with handle:
+            if hashlib.sha256(handle.read()).hexdigest() != source_digest:
+                raise SampleExportError(_SAVE_ERROR)
+
+    def _revalidate_metadata_windows(self, root: Path, source_digest: str) -> None:
+        metadata_fd, _ = self._open_win_metadata(root, create=False)
+        try:
+            handle = os.fdopen(metadata_fd, "rb")
+        except BaseException:
+            os.close(metadata_fd)
+            raise
+        with handle:
+            if hashlib.sha256(handle.read()).hexdigest() != source_digest:
+                raise SampleExportError(_SAVE_ERROR)
+
+    def _commit_override_posix(
+        self, root_fd: int, content: bytes, source_digest: str
+    ) -> tuple[int, int]:
+        """Write a sibling temp file, close it, then atomically rename it in place."""
+        name = f".metadata.tsv.{os.getpid()}.override"
+        temp_fd = os.open(
+            name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=root_fd
+        )
+        try:
+            try:
+                self._write_all(temp_fd, content)
+                os.fsync(temp_fd)
+                identity = _identity(os.fstat(temp_fd))
+            finally:
+                # Close exactly once and never retry, so a descriptor number
+                # reused by another thread can never be closed here.
+                os.close(temp_fd)
+        except BaseException:
+            try:
+                os.unlink(name, dir_fd=root_fd)
+            except OSError:
+                pass
+            raise
+        try:
+            self._revalidate_metadata_posix(root_fd, source_digest)
+            os.rename(name, "metadata.tsv", src_dir_fd=root_fd, dst_dir_fd=root_fd)
+        except BaseException:
+            try:
+                os.unlink(name, dir_fd=root_fd)
+            except OSError:
+                pass
+            raise
+        return identity
+
+    def _commit_override_windows(
+        self, root: Path, content: bytes, source_digest: str
+    ) -> tuple[int, int]:
+        temp_path = root / f".metadata.tsv.{os.getpid()}.override"
+        temp_fd = os.open(
+            str(temp_path),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | _BINARY_FLAG,
+            0o600,
+        )
+        try:
+            try:
+                self._write_all(temp_fd, content)
+                os.fsync(temp_fd)
+                identity = _identity(os.fstat(temp_fd))
+            finally:
+                # Close exactly once and never retry, so a descriptor number
+                # reused by another thread can never be closed here.
+                os.close(temp_fd)
+        except BaseException:
+            try:
+                os.unlink(str(temp_path))
+            except OSError:
+                pass
+            raise
+        try:
+            self._revalidate_metadata_windows(root, source_digest)
+            os.replace(str(temp_path), str(root / "metadata.tsv"))
+        except BaseException:
+            try:
+                os.unlink(str(temp_path))
+            except OSError:
+                pass
+            raise
+        return identity
+
+    def _override_windows(self, result: SampleSave, sentence: str) -> SampleSave:
+        root = self._verify_win_root()
+        # Non-blocking: a busy dataset must fail fast so the caller's state
+        # lock is never held while waiting on another process.
+        with self._win_lock(root, blocking=False):
+            clips_dir = self._open_win_clips(root)
+            self._verify_win_wav(clips_dir, result)
+            metadata_fd, _ = self._open_win_metadata(root, create=False)
+            with os.fdopen(metadata_fd, "r+b") as metadata:
+                content, row, total, identity, source_digest = self._override_row(
+                    metadata, result, sentence
+                )
+            if content is None:
+                return self._override_result(result, None, row, identity, total)
+            committed = self._commit_override_windows(root, content, source_digest)
+            return self._override_result(result, content, row, committed, total)
+
+    def override(self, result: SampleSave, sentence: str) -> SampleSave:
+        """Update one committed row's corrected sentence, leaving its WAV intact."""
+        self._validate_result(result)
+        try:
+            with self._lock:
+                if os.name == "nt":
+                    return self._override_windows(result, sentence)
+                with _owned_fd(self._open_root()) as root_fd:
+                    # Non-blocking: a busy dataset must fail fast so the
+                    # caller's state lock is never held while waiting on
+                    # another process.
+                    with _owned_fd(self._open_lock(root_fd, blocking=False)) as lock_fd:
+                        try:
+                            with _owned_fd(self._open_clips(root_fd)) as clips_fd:
+                                self._verify_wav(clips_fd, result)
+                            metadata_fd, _ = self._open_metadata(
+                                root_fd, create=False
+                            )
+                            with os.fdopen(metadata_fd, "r+b") as metadata:
+                                content, row, total, identity, source_digest = (
+                                    self._override_row(metadata, result, sentence)
+                                )
+                            if content is None:
+                                return self._override_result(
+                                    result, None, row, identity, total
+                                )
+                            committed = self._commit_override_posix(
+                                root_fd, content, source_digest
+                            )
+                            return self._override_result(
+                                result, content, row, committed, total
+                            )
                         finally:
                             fcntl.flock(lock_fd, fcntl.LOCK_UN)
         except SampleExportError:

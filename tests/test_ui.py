@@ -180,6 +180,36 @@ class NativeUITests(unittest.TestCase):
         self.assertEqual(self.window.raw_edit.toPlainText(), "")
         self.assertEqual(self.window.corrected_edit.toPlainText(), "")
 
+    def test_save_again_overrides_the_saved_sample(self):
+        self.controller.toggle_record()
+        self.assertTrue(_pump_until(self.app, lambda: self.window._status["state"] == "recording"))
+        self.controller.toggle_record()
+        self.assertTrue(_pump_until(self.app, lambda: self.window._status["state"] == "review"))
+        self.window.corrected_edit.setPlainText(EDITED_SORANI)
+        self.app.processEvents()
+        self.window._on_save()
+        self.assertTrue(_pump_until(self.app, lambda: bool(self.window._status.get("saved"))))
+        self.assertFalse(self.window.save_button.isEnabled())
+
+        # Fix the correction after saving -> Save becomes available again
+        self.window.corrected_edit.setPlainText(RAW_SORANI)
+        self.app.processEvents()
+        self.assertTrue(self.window.save_button.isEnabled())
+        self.assertIn("edited", self.window.diff_saved.text())
+
+        # Saving again overrides the saved sample in place
+        self.window._on_save()
+        self.assertTrue(_pump_until(self.app, lambda: "Updated" in self.window.slug_notice.text()))
+        tsv_path = self.export_dir / "metadata.tsv"
+        with tsv_path.open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle, delimiter="\t"))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["sentence"], RAW_SORANI)
+        self.assertEqual(rows[0]["path"], "clips/0001.wav")
+        self.assertEqual(list((self.export_dir / "clips").glob("*.wav")), [self.export_dir / "clips" / "0001.wav"])
+        self.assertFalse(self.window.save_button.isEnabled())
+        self.assertNotIn("edited", self.window.diff_saved.text())
+
     def test_hotwords_toggle(self):
         self.assertFalse(self.window.hotwords_switch.isChecked())
         self.window.hotwords_switch.click()
