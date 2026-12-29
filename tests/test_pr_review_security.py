@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -73,6 +74,10 @@ class WorkflowSecurityTests(unittest.TestCase):
 requires_betterleaks = unittest.skipUnless(shutil.which("betterleaks"), "betterleaks is not installed")
 
 
+@unittest.skipUnless(
+    sys.platform.startswith("linux"),
+    "the patch-scan boundary targets the ubuntu CI runner; other platforms' bash differs",
+)
 class PatchScanTests(unittest.TestCase):
     def run_scan(
         self,

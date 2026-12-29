@@ -136,12 +136,21 @@ class SampleExporter:
 
     @staticmethod
     def _open_lock(root_fd: int) -> int:
-        fd = os.open(
-            _LOCK_NAME,
-            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
-            0o600,
-            dir_fd=root_fd,
-        )
+        # Create-then-open: O_NOFOLLOW | O_CREAT on a missing file fails with
+        # ENOENT on macOS, and O_EXCL keeps the create phase symlink-safe.
+        try:
+            fd = os.open(
+                _LOCK_NAME,
+                os.O_RDWR | os.O_CREAT | os.O_EXCL,
+                0o600,
+                dir_fd=root_fd,
+            )
+        except FileExistsError:
+            fd = os.open(
+                _LOCK_NAME,
+                os.O_RDWR | os.O_NOFOLLOW,
+                dir_fd=root_fd,
+            )
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise SampleExportError(_SAVE_ERROR)
