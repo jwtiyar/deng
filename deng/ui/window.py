@@ -13,12 +13,14 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
+from .. import __version__
 from ..diff import diff_words, format_take
 from .controller import DengController
 from .dialogs import ClearConfirmDialog, CommandEntry, CommandPaletteDialog
@@ -288,12 +290,15 @@ class DengWindow(QMainWindow):
         ckb.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
         edition = QLabel("TAKE SHEET / LOCAL")
         edition.setObjectName("edition")
+        self.version_label = QLabel(f"v{__version__}")
+        self.version_label.setObjectName("edition")
 
         row.addWidget(self.brand_lamp)
         row.addWidget(latin)
         row.addWidget(ckb)
         row.addSpacing(4)
         row.addWidget(edition)
+        row.addWidget(self.version_label)
         row.addStretch(1)
 
         local_lbl = QLabel("● LOCAL ONLY")
@@ -338,9 +343,17 @@ class DengWindow(QMainWindow):
         layout.addWidget(self.slug_notice)
         return bar
 
-    def _build_transport_rail(self) -> QWidget:
+    def _build_transport_rail(self) -> QScrollArea:
+        scroll = QScrollArea()
+        scroll.setFixedWidth(216)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }")
+        scroll.viewport().setAutoFillBackground(False)
+
         rail = QWidget()
-        rail.setFixedWidth(216)
+        rail.setMinimumWidth(200)
         layout = QVBoxLayout(rail)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
@@ -417,7 +430,8 @@ class DengWindow(QMainWindow):
         priv_row.addWidget(shield_lbl, 0, Qt.AlignmentFlag.AlignTop)
         priv_row.addWidget(priv_txt, 1)
         layout.addLayout(priv_row)
-        return rail
+        scroll.setWidget(rail)
+        return scroll
 
     def _build_review_area(self) -> QStackedWidget:
         self.review_stack = QStackedWidget()

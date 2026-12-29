@@ -252,6 +252,20 @@ class NativeUITests(unittest.TestCase):
             self.assertIn("close", emitted)
             shutdown.assert_called_once()
 
+    def test_transport_rail_never_overlaps_on_short_window_with_error(self) -> None:
+        self.window.stack.setCurrentIndex(1)
+        self.window.error_text.setText("Sample error message line one\nline two")
+        self.window.error_banner.show()
+        self.window.resize(1040, 620)
+        self.window.show()
+        self.app.processEvents()
+
+        grid_wrap = self.window.clear_button.parentWidget()
+        rail = grid_wrap.parentWidget()
+        grid_bottom = grid_wrap.geometry().bottom() + 1
+        hw_top = self.window.hotwords_switch.mapTo(rail, self.window.hotwords_switch.rect().topLeft()).y()
+        self.assertGreaterEqual(hw_top, grid_bottom)
+
 
 if __name__ == "__main__":
     unittest.main()
