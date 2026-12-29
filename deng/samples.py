@@ -731,11 +731,14 @@ class SampleExporter:
 
     def _override_row(
         self, metadata: BinaryIO, result: SampleSave, sentence: str
-    ) -> tuple[bytes | None, bytes, int]:
-        """Validate the saved row and build the replacement file content."""
+    ) -> tuple[bytes | None, bytes, int, tuple[int, int]]:
+        """Validate the saved row and build the replacement file content.
+
+        The row is matched by relative path and exact content digest rather
+        than whole-file identity, so handles stay usable across the atomic
+        metadata replacements that every override commit performs.
+        """
         _, total, identity = self._inspect_metadata(metadata)
-        if identity != result._metadata_identity:
-            raise SampleExportError(_SAVE_ERROR)
         metadata.seek(0)
         lines = metadata.readlines()
         matches = [
@@ -752,12 +755,12 @@ class SampleExporter:
             raise SampleExportError(_SAVE_ERROR)
         normalized = self._validated_text(sentence, columns[3])
         if normalized == columns[1]:
-            return None, lines[index], total
+            return None, lines[index], total, identity
         row = (f"{columns[0]}\t{normalized}\t{columns[2]}\t{columns[3]}\n").encode(
             "utf-8"
         )
         content = b"".join(lines[:index]) + row + b"".join(lines[index + 1 :])
-        return content, row, total
+        return content, row, total, identity
 
     @staticmethod
     def _override_result(
@@ -785,23 +788,21 @@ class SampleExporter:
         temp_fd = os.open(
             name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=root_fd
         )
-        durable = False
         try:
-            self._write_all(temp_fd, content)
-            os.fsync(temp_fd)
-            identity = _identity(os.fstat(temp_fd))
-            os.close(temp_fd)
-            durable = True
-        finally:
-            if not durable:
-                try:
-                    os.close(temp_fd)
-                except OSError:
-                    pass
-                try:
-                    os.unlink(name, dir_fd=root_fd)
-                except OSError:
-                    pass
+            try:
+                self._write_all(temp_fd, content)
+                os.fsync(temp_fd)
+                identity = _identity(os.fstat(temp_fd))
+            finally:
+                # Close exactly once and never retry, so a descriptor number
+                # reused by another thread can never be closed here.
+                os.close(temp_fd)
+        except BaseException:
+            try:
+                os.unlink(name, dir_fd=root_fd)
+            except OSError:
+                pass
+            raise
         try:
             os.rename(name, "metadata.tsv", src_dir_fd=root_fd, dst_dir_fd=root_fd)
         except BaseException:
@@ -819,23 +820,21 @@ class SampleExporter:
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | _BINARY_FLAG,
             0o600,
         )
-        durable = False
         try:
-            self._write_all(temp_fd, content)
-            os.fsync(temp_fd)
-            identity = _identity(os.fstat(temp_fd))
-            os.close(temp_fd)
-            durable = True
-        finally:
-            if not durable:
-                try:
-                    os.close(temp_fd)
-                except OSError:
-                    pass
-                try:
-                    os.unlink(str(temp_path))
-                except OSError:
-                    pass
+            try:
+                self._write_all(temp_fd, content)
+                os.fsync(temp_fd)
+                identity = _identity(os.fstat(temp_fd))
+            finally:
+                # Close exactly once and never retry, so a descriptor number
+                # reused by another thread can never be closed here.
+                os.close(temp_fd)
+        except BaseException:
+            try:
+                os.unlink(str(temp_path))
+            except OSError:
+                pass
+            raise
         try:
             os.replace(str(temp_path), str(root / "metadata.tsv"))
         except BaseException:
@@ -853,13 +852,13 @@ class SampleExporter:
             self._verify_win_wav(clips_dir, result)
             metadata_fd, _ = self._open_win_metadata(root, create=False)
             with os.fdopen(metadata_fd, "r+b") as metadata:
-                content, row, total = self._override_row(metadata, result, sentence)
-            if content is None:
-                return self._override_result(
-                    result, None, row, result._metadata_identity, total
+                content, row, total, identity = self._override_row(
+                    metadata, result, sentence
                 )
-            identity = self._commit_override_windows(root, content)
-            return self._override_result(result, content, row, identity, total)
+            if content is None:
+                return self._override_result(result, None, row, identity, total)
+            committed = self._commit_override_windows(root, content)
+            return self._override_result(result, content, row, committed, total)
 
     def override(self, result: SampleSave, sentence: str) -> SampleSave:
         """Update one committed row's corrected sentence, leaving its WAV intact."""
@@ -877,16 +876,16 @@ class SampleExporter:
                                 root_fd, create=False
                             )
                             with os.fdopen(metadata_fd, "r+b") as metadata:
-                                content, row, total = self._override_row(
+                                content, row, total, identity = self._override_row(
                                     metadata, result, sentence
                                 )
                             if content is None:
                                 return self._override_result(
-                                    result, None, row, result._metadata_identity, total
+                                    result, None, row, identity, total
                                 )
-                            identity = self._commit_override_posix(root_fd, content)
+                            committed = self._commit_override_posix(root_fd, content)
                             return self._override_result(
-                                result, content, row, identity, total
+                                result, content, row, committed, total
                             )
                         finally:
                             fcntl.flock(lock_fd, fcntl.LOCK_UN)

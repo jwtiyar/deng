@@ -164,7 +164,19 @@ class SampleExporterTests(unittest.TestCase):
             exporter.override(result, "fixed")
         self.assertFalse((self.root / "clips" / result.filename).exists())
 
-    def test_override_fails_closed_when_metadata_is_replaced(self):
+    def test_override_fails_closed_when_the_saved_row_is_tampered(self):
+        exporter = samples_module.SampleExporter(self.root)
+        audio = np.zeros(16_000, dtype=np.float32)
+        result = exporter.save(audio, "first", RAW)
+        before = (self.root / "metadata.tsv").read_bytes()
+        tampered = before.replace(b"\tfirst\t", b"\ttampered\t")
+        (self.root / "metadata.tsv").write_bytes(tampered)
+
+        with self.assertRaises(samples_module.SampleExportError):
+            exporter.override(result, "fixed")
+        self.assertEqual((self.root / "metadata.tsv").read_bytes(), tampered)
+
+    def test_override_succeeds_when_metadata_is_replaced_with_identical_content(self):
         exporter = samples_module.SampleExporter(self.root)
         audio = np.zeros(16_000, dtype=np.float32)
         result = exporter.save(audio, "first", RAW)
@@ -173,9 +185,28 @@ class SampleExporterTests(unittest.TestCase):
         (self.root / "metadata.tsv").unlink()
         (self.root / "metadata.tsv").write_bytes(before)
 
-        with self.assertRaises(samples_module.SampleExportError):
-            exporter.override(result, "fixed")
-        self.assertEqual((self.root / "metadata.tsv").read_bytes(), before)
+        updated = exporter.override(result, "fixed")
+
+        self.assertEqual(updated.filename, result.filename)
+        with (self.root / "metadata.tsv").open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle, delimiter="\t"))
+        self.assertEqual([row["sentence"] for row in rows], ["fixed"])
+
+    def test_override_with_independent_handles_updates_both_rows(self):
+        first_exporter = samples_module.SampleExporter(self.root)
+        second_exporter = samples_module.SampleExporter(self.root)
+        audio = np.zeros(16_000, dtype=np.float32)
+        first = first_exporter.save(audio, "first", RAW)
+        second = second_exporter.save(audio, "second", RAW)
+
+        first_exporter.override(first, "fixed first")
+        second_exporter.override(second, "fixed second")
+
+        with (self.root / "metadata.tsv").open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle, delimiter="\t"))
+        self.assertEqual(
+            [row["sentence"] for row in rows], ["fixed first", "fixed second"]
+        )
 
     def test_override_fails_closed_when_the_wav_is_deleted(self):
         exporter = samples_module.SampleExporter(self.root)
@@ -195,8 +226,13 @@ class SampleExporterTests(unittest.TestCase):
         result = exporter.save(audio, "first", RAW)
         before = (self.root / "metadata.tsv").read_bytes()
 
-        (self.root / "clips" / result.filename).unlink()
-        (self.root / "clips" / result.filename).write_bytes(b"not a wav")
+        # Create the replacement before unlinking so its inode is guaranteed
+        # to differ from the original WAV.
+        replacement = self.root / "clips" / "replacement.wav"
+        replacement.write_bytes(b"not a wav")
+        wav_path = self.root / "clips" / result.filename
+        wav_path.unlink()
+        replacement.rename(wav_path)
 
         with self.assertRaises(samples_module.SampleExportError):
             exporter.override(result, "fixed")
