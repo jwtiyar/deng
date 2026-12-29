@@ -731,16 +731,19 @@ class SampleExporter:
 
     def _override_row(
         self, metadata: BinaryIO, result: SampleSave, sentence: str
-    ) -> tuple[bytes | None, bytes, int, tuple[int, int]]:
+    ) -> tuple[bytes | None, bytes, int, tuple[int, int], str]:
         """Validate the saved row and build the replacement file content.
 
         The row is matched by relative path and exact content digest rather
         than whole-file identity, so handles stay usable across the atomic
-        metadata replacements that every override commit performs.
+        metadata replacements that every override commit performs. The
+        source digest of the file as read is returned so the commit can
+        reject any external change made in the meantime.
         """
         _, total, identity = self._inspect_metadata(metadata)
         metadata.seek(0)
         lines = metadata.readlines()
+        source_digest = hashlib.sha256(b"".join(lines)).hexdigest()
         matches = [
             index
             for index, line in enumerate(lines[1:], start=1)
@@ -755,12 +758,12 @@ class SampleExporter:
             raise SampleExportError(_SAVE_ERROR)
         normalized = self._validated_text(sentence, columns[3])
         if normalized == columns[1]:
-            return None, lines[index], total, identity
+            return None, lines[index], total, identity, source_digest
         row = (f"{columns[0]}\t{normalized}\t{columns[2]}\t{columns[3]}\n").encode(
             "utf-8"
         )
         content = b"".join(lines[:index]) + row + b"".join(lines[index + 1 :])
-        return content, row, total, identity
+        return content, row, total, identity, source_digest
 
     @staticmethod
     def _override_result(
@@ -782,7 +785,32 @@ class SampleExporter:
             _row_digest=hashlib.sha256(row).hexdigest(),
         )
 
-    def _commit_override_posix(self, root_fd: int, content: bytes) -> tuple[int, int]:
+    def _revalidate_metadata_posix(self, root_fd: int, source_digest: str) -> None:
+        """Reject the commit when metadata.tsv changed after it was read."""
+        metadata_fd, _ = self._open_metadata(root_fd, create=False)
+        try:
+            handle = os.fdopen(metadata_fd, "rb")
+        except BaseException:
+            os.close(metadata_fd)
+            raise
+        with handle:
+            if hashlib.sha256(handle.read()).hexdigest() != source_digest:
+                raise SampleExportError(_SAVE_ERROR)
+
+    def _revalidate_metadata_windows(self, root: Path, source_digest: str) -> None:
+        metadata_fd, _ = self._open_win_metadata(root, create=False)
+        try:
+            handle = os.fdopen(metadata_fd, "rb")
+        except BaseException:
+            os.close(metadata_fd)
+            raise
+        with handle:
+            if hashlib.sha256(handle.read()).hexdigest() != source_digest:
+                raise SampleExportError(_SAVE_ERROR)
+
+    def _commit_override_posix(
+        self, root_fd: int, content: bytes, source_digest: str
+    ) -> tuple[int, int]:
         """Write a sibling temp file, close it, then atomically rename it in place."""
         name = f".metadata.tsv.{os.getpid()}.override"
         temp_fd = os.open(
@@ -804,6 +832,7 @@ class SampleExporter:
                 pass
             raise
         try:
+            self._revalidate_metadata_posix(root_fd, source_digest)
             os.rename(name, "metadata.tsv", src_dir_fd=root_fd, dst_dir_fd=root_fd)
         except BaseException:
             try:
@@ -813,7 +842,9 @@ class SampleExporter:
             raise
         return identity
 
-    def _commit_override_windows(self, root: Path, content: bytes) -> tuple[int, int]:
+    def _commit_override_windows(
+        self, root: Path, content: bytes, source_digest: str
+    ) -> tuple[int, int]:
         temp_path = root / f".metadata.tsv.{os.getpid()}.override"
         temp_fd = os.open(
             str(temp_path),
@@ -836,6 +867,7 @@ class SampleExporter:
                 pass
             raise
         try:
+            self._revalidate_metadata_windows(root, source_digest)
             os.replace(str(temp_path), str(root / "metadata.tsv"))
         except BaseException:
             try:
@@ -852,12 +884,12 @@ class SampleExporter:
             self._verify_win_wav(clips_dir, result)
             metadata_fd, _ = self._open_win_metadata(root, create=False)
             with os.fdopen(metadata_fd, "r+b") as metadata:
-                content, row, total, identity = self._override_row(
+                content, row, total, identity, source_digest = self._override_row(
                     metadata, result, sentence
                 )
             if content is None:
                 return self._override_result(result, None, row, identity, total)
-            committed = self._commit_override_windows(root, content)
+            committed = self._commit_override_windows(root, content, source_digest)
             return self._override_result(result, content, row, committed, total)
 
     def override(self, result: SampleSave, sentence: str) -> SampleSave:
@@ -876,14 +908,16 @@ class SampleExporter:
                                 root_fd, create=False
                             )
                             with os.fdopen(metadata_fd, "r+b") as metadata:
-                                content, row, total, identity = self._override_row(
-                                    metadata, result, sentence
+                                content, row, total, identity, source_digest = (
+                                    self._override_row(metadata, result, sentence)
                                 )
                             if content is None:
                                 return self._override_result(
                                     result, None, row, identity, total
                                 )
-                            committed = self._commit_override_posix(root_fd, content)
+                            committed = self._commit_override_posix(
+                                root_fd, content, source_digest
+                            )
                             return self._override_result(
                                 result, content, row, committed, total
                             )

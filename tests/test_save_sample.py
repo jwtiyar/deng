@@ -334,6 +334,31 @@ class SampleExporterTests(unittest.TestCase):
             rows = list(csv.DictReader(handle, delimiter="\t"))
         self.assertEqual([row["sentence"] for row in rows], ["fixed"])
 
+    def test_override_rejects_when_metadata_changes_during_commit(self):
+        exporter = samples_module.SampleExporter(self.root)
+        audio = np.zeros(16_000, dtype=np.float32)
+        result = exporter.save(audio, "first", RAW)
+        real_write_all = samples_module.SampleExporter._write_all
+
+        def external_edit_then_write(self_, fd, data):
+            with (self.root / "metadata.tsv").open("ab") as handle:
+                handle.write(b"clips/9999.wav\tintruder\t1.00\tdem asr\n")
+            return real_write_all(fd, data)
+
+        with mock.patch.object(
+            samples_module.SampleExporter, "_write_all", external_edit_then_write
+        ):
+            with self.assertRaises(samples_module.SampleExportError):
+                exporter.override(result, "fixed")
+
+        meta = (self.root / "metadata.tsv").read_text(encoding="utf-8")
+        self.assertIn("intruder", meta)
+        self.assertNotIn("fixed", meta)
+        self.assertEqual(
+            sorted(entry.name for entry in self.root.iterdir()),
+            sorted(["clips", "metadata.tsv", samples_module._LOCK_NAME]),
+        )
+
     def test_rejects_a_symlinked_dataset_root(self):
         outside = self.root / "outside"
         outside.mkdir()
@@ -496,7 +521,7 @@ class SaveSampleConcurrencyTests(unittest.TestCase):
         clips = root / "clips"
         self.assertEqual(list(clips.glob("*.wav")) if clips.exists() else [], [])
 
-    def test_purge_during_override_returns_success_and_keeps_the_correction(self):
+    def test_purge_during_override_waits_for_the_commit_then_clears_state(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
@@ -537,19 +562,51 @@ class SaveSampleConcurrencyTests(unittest.TestCase):
         purge = threading.Thread(target=core.purge_private, daemon=True)
         purge.start()
         purge.join(timeout=0.2)
-        self.assertFalse(purge.is_alive(), "purge waited for the override")
+        self.assertTrue(purge.is_alive(), "purge must wait for the in-flight commit")
         blocking.release.set()
         thread.join(timeout=2)
+        purge.join(timeout=1)
 
         self.assertFalse(thread.is_alive())
+        self.assertFalse(purge.is_alive())
         self.assertEqual(errors, [])
         self.assertEqual(len(results), 1)
-        self.assertFalse(results[0]["saved"])
         self.assertFalse(core.status()["saved"])
         with (root / "metadata.tsv").open(encoding="utf-8", newline="") as handle:
             rows = list(csv.DictReader(handle, delimiter="\t"))
         self.assertEqual([row["sentence"] for row in rows], ["fixed sentence"])
         self.assertEqual(list((root / "clips").glob("*.wav")), [root / "clips" / "0001.wav"])
+
+    def test_stale_override_returns_conflict_without_writing(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        core = DengCore(
+            model=FakeModel(),
+            model_name="ct2-ckb-test",
+            recorder=FakeRecorder(),
+            player=lambda audio, rate: None,
+            copier=lambda text: True,
+        )
+        self.addCleanup(core.close)
+        core.toggle_record()
+        core.toggle_record()
+        deadline = time.monotonic() + 2
+        while core.status()["state"] != "review" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        core.consume_transcript()
+        exporter = samples_module.SampleExporter(root)
+        core.save_sample(core.action_token(), CORRECTED, RAW, exporter)
+        token = core.action_token()
+
+        core.purge_private()
+        with self.assertRaises(CoreError) as raised:
+            core.save_sample(token, "fixed sentence", RAW, exporter)
+
+        self.assertEqual(raised.exception.status_code, 409)
+        with (root / "metadata.tsv").open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle, delimiter="\t"))
+        self.assertEqual([row["sentence"] for row in rows], [CORRECTED])
 
 
 class SaveAgainTests(unittest.TestCase):

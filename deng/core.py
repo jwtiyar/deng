@@ -499,14 +499,31 @@ class DengCore:
             # The action lock prevents a new take during export. Purge remains
             # immediate and invalidates the generation without holding this lock.
             if previously_saved:
-                # The row update is verified against the saved handle and fails
-                # closed. It cannot be un-applied, so a stale generation is
-                # reported as a completed save rather than a cancellation.
-                result = exporter.override(previous_result, normalized)
-                notice = f"Updated {result.filename} · {result.total} total"
-            else:
-                result = exporter.save(audio, normalized, raw_prediction)
-                notice = f"Saved {result.filename} · {result.total} total"
+                # Coordinate the commit with generation validation: the
+                # condition lock holds off a purge for the short metadata
+                # rewrite, and a stale generation is rejected before anything
+                # is written, so a correction can never land after a purge.
+                with self._condition:
+                    current = (
+                        generation == self._private_generation
+                        and take_id == self._take_id
+                        and self._state == "review"
+                    )
+                    if not current:
+                        raise CoreError(409, _ACTION_CHANGED)
+                    result = exporter.override(previous_result, normalized)
+                    self._saved = True
+                    self._saved_path = result.relative_path
+                    self._sample_count = result.total
+                    self._saved_sentence = normalized
+                    self._last_save_result = result
+                    self._notice = f"Updated {result.filename} · {result.total} total"
+                    self._error = ""
+                    self._condition.notify_all()
+                    return self._status_locked()
+
+            result = exporter.save(audio, normalized, raw_prediction)
+            notice = f"Saved {result.filename} · {result.total} total"
 
             with self._condition:
                 current = (
@@ -520,27 +537,20 @@ class DengCore:
                     self._sample_count = result.total
                     self._saved_sentence = normalized
                     self._last_save_result = result
-                    if not previously_saved:
-                        self._last_audio = None
+                    self._last_audio = None
                     self._notice = notice
                     self._error = ""
                     self._condition.notify_all()
                     status = self._status_locked()
             if not current:
-                if not previously_saved:
-                    try:
-                        exporter.rollback(result)
-                    except Exception as exc:
-                        raise CoreError(
-                            409,
-                            "Save was cancelled, but cleanup failed. Check the dataset folder.",
-                        ) from exc
-                    raise CoreError(409, _ACTION_CHANGED)
-                # The override already committed the correction to the dataset;
-                # the intervening purge only cleared in-memory state. Report the
-                # completed save instead of claiming the action was cancelled.
-                with self._condition:
-                    return self._status_locked()
+                try:
+                    exporter.rollback(result)
+                except Exception as exc:
+                    raise CoreError(
+                        409,
+                        "Save was cancelled, but cleanup failed. Check the dataset folder.",
+                    ) from exc
+                raise CoreError(409, _ACTION_CHANGED)
             return status
 
     def replay(self, token: CoreActionToken | None = None) -> dict[str, Any]:
