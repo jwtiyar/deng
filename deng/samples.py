@@ -707,10 +707,32 @@ class SampleExporter:
         except Exception as exc:
             raise SampleExportError(_SAVE_ERROR) from exc
 
-    def _override_metadata(
+    @staticmethod
+    def _verify_wav(clips_fd: int, result: SampleSave) -> None:
+        info = os.stat(result.filename, dir_fd=clips_fd, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or _identity(info) != result._wav_identity:
+            raise SampleExportError(_SAVE_ERROR)
+
+    @staticmethod
+    def _verify_win_wav(clips_dir: Path, result: SampleSave) -> None:
+        info = os.lstat(clips_dir / result.filename)
+        if (
+            _is_link_or_reparse(info)
+            or not stat.S_ISREG(info.st_mode)
+            or _identity(info) != result._wav_identity
+        ):
+            raise SampleExportError(_SAVE_ERROR)
+
+    @staticmethod
+    def _write_all(fd: int, data: bytes) -> None:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view) :]
+
+    def _override_row(
         self, metadata: BinaryIO, result: SampleSave, sentence: str
-    ) -> SampleSave:
-        """Replace one verified row's sentence inside an open metadata file."""
+    ) -> tuple[bytes, bytes] | None:
+        """Validate the saved row and build the replacement file content."""
         _, _, identity = self._inspect_metadata(metadata)
         if identity != result._metadata_identity:
             raise SampleExportError(_SAVE_ERROR)
@@ -730,35 +752,86 @@ class SampleExporter:
             raise SampleExportError(_SAVE_ERROR)
         normalized = self._validated_text(sentence, columns[3])
         if normalized == columns[1]:
-            return result
-        replacement = (
-            f"{columns[0]}\t{normalized}\t{columns[2]}\t{columns[3]}\n"
-        ).encode("utf-8")
-        updated = lines[:index] + [replacement] + lines[index + 1 :]
-        metadata.seek(0)
-        metadata.writelines(updated)
-        metadata.truncate()
-        metadata.flush()
-        os.fsync(metadata.fileno())
-        info = os.fstat(metadata.fileno())
+            return None
+        row = (f"{columns[0]}\t{normalized}\t{columns[2]}\t{columns[3]}\n").encode(
+            "utf-8"
+        )
+        return b"".join(lines[:index]) + row + b"".join(lines[index + 1 :]), row
+
+    @staticmethod
+    def _override_result(
+        result: SampleSave, content: bytes, row: bytes, identity: tuple[int, int]
+    ) -> SampleSave:
         return SampleSave(
             filename=result.filename,
             relative_path=result.relative_path,
             duration_s=result.duration_s,
             total=result.total,
             _metadata_existed=True,
-            _original_size=info.st_size,
-            _metadata_identity=_identity(info),
+            _original_size=len(content),
+            _metadata_identity=identity,
             _wav_identity=result._wav_identity,
-            _row_digest=hashlib.sha256(replacement).hexdigest(),
+            _row_digest=hashlib.sha256(row).hexdigest(),
         )
+
+    def _commit_override_posix(self, root_fd: int, content: bytes) -> tuple[int, int]:
+        """Replace metadata.tsv atomically via a sibling temp file and rename."""
+        name = f".metadata.tsv.{os.getpid()}.override"
+        temp_fd = os.open(
+            name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=root_fd
+        )
+        renamed = False
+        try:
+            self._write_all(temp_fd, content)
+            os.fsync(temp_fd)
+            identity = _identity(os.fstat(temp_fd))
+            os.rename(name, "metadata.tsv", src_dir_fd=root_fd, dst_dir_fd=root_fd)
+            renamed = True
+        finally:
+            os.close(temp_fd)
+            if not renamed:
+                try:
+                    os.unlink(name, dir_fd=root_fd)
+                except OSError:
+                    pass
+        return identity
+
+    def _commit_override_windows(self, root: Path, content: bytes) -> tuple[int, int]:
+        temp_path = root / f".metadata.tsv.{os.getpid()}.override"
+        temp_fd = os.open(
+            str(temp_path),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | _BINARY_FLAG,
+            0o600,
+        )
+        replaced = False
+        try:
+            self._write_all(temp_fd, content)
+            os.fsync(temp_fd)
+            identity = _identity(os.fstat(temp_fd))
+            os.replace(str(temp_path), str(root / "metadata.tsv"))
+            replaced = True
+        finally:
+            os.close(temp_fd)
+            if not replaced:
+                try:
+                    os.unlink(str(temp_path))
+                except OSError:
+                    pass
+        return identity
 
     def _override_windows(self, result: SampleSave, sentence: str) -> SampleSave:
         root = self._verify_win_root()
         with self._win_lock(root):
+            clips_dir = self._open_win_clips(root)
+            self._verify_win_wav(clips_dir, result)
             metadata_fd, _ = self._open_win_metadata(root, create=False)
             with os.fdopen(metadata_fd, "r+b") as metadata:
-                return self._override_metadata(metadata, result, sentence)
+                prepared = self._override_row(metadata, result, sentence)
+            if prepared is None:
+                return result
+            content, row = prepared
+            identity = self._commit_override_windows(root, content)
+            return self._override_result(result, content, row, identity)
 
     def override(self, result: SampleSave, sentence: str) -> SampleSave:
         """Update one committed row's corrected sentence, leaving its WAV intact."""
@@ -770,9 +843,22 @@ class SampleExporter:
                 with _owned_fd(self._open_root()) as root_fd:
                     with _owned_fd(self._open_lock(root_fd)) as lock_fd:
                         try:
-                            metadata_fd, _ = self._open_metadata(root_fd, create=False)
+                            with _owned_fd(self._open_clips(root_fd)) as clips_fd:
+                                self._verify_wav(clips_fd, result)
+                            metadata_fd, _ = self._open_metadata(
+                                root_fd, create=False
+                            )
                             with os.fdopen(metadata_fd, "r+b") as metadata:
-                                return self._override_metadata(metadata, result, sentence)
+                                prepared = self._override_row(
+                                    metadata, result, sentence
+                                )
+                            if prepared is None:
+                                return result
+                            content, row = prepared
+                            identity = self._commit_override_posix(root_fd, content)
+                            return self._override_result(
+                                result, content, row, identity
+                            )
                         finally:
                             fcntl.flock(lock_fd, fcntl.LOCK_UN)
         except SampleExportError:

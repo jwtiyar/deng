@@ -7,6 +7,7 @@ import wave
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 
@@ -174,6 +175,67 @@ class SampleExporterTests(unittest.TestCase):
         with self.assertRaises(samples_module.SampleExportError):
             exporter.override(result, "fixed")
         self.assertEqual((self.root / "metadata.tsv").read_bytes(), before)
+
+    def test_override_fails_closed_when_the_wav_is_deleted(self):
+        exporter = samples_module.SampleExporter(self.root)
+        audio = np.zeros(16_000, dtype=np.float32)
+        result = exporter.save(audio, "first", RAW)
+        before = (self.root / "metadata.tsv").read_bytes()
+
+        (self.root / "clips" / result.filename).unlink()
+
+        with self.assertRaises(samples_module.SampleExportError):
+            exporter.override(result, "fixed")
+        self.assertEqual((self.root / "metadata.tsv").read_bytes(), before)
+
+    def test_override_fails_closed_when_the_wav_is_replaced(self):
+        exporter = samples_module.SampleExporter(self.root)
+        audio = np.zeros(16_000, dtype=np.float32)
+        result = exporter.save(audio, "first", RAW)
+        before = (self.root / "metadata.tsv").read_bytes()
+
+        (self.root / "clips" / result.filename).unlink()
+        (self.root / "clips" / result.filename).write_bytes(b"not a wav")
+
+        with self.assertRaises(samples_module.SampleExportError):
+            exporter.override(result, "fixed")
+        self.assertEqual((self.root / "metadata.tsv").read_bytes(), before)
+
+    def test_override_updates_only_the_matching_row(self):
+        exporter = samples_module.SampleExporter(self.root)
+        audio = np.zeros(16_000, dtype=np.float32)
+        first = exporter.save(audio, "first", RAW)
+        exporter.save(audio, "second", RAW)
+
+        exporter.override(first, "fixed")
+
+        with (self.root / "metadata.tsv").open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle, delimiter="\t"))
+        self.assertEqual([row["sentence"] for row in rows], ["fixed", "second"])
+        self.assertEqual(
+            [row["path"] for row in rows], ["clips/0001.wav", "clips/0002.wav"]
+        )
+
+    def test_override_commit_failure_keeps_original_metadata_and_cleans_up(self):
+        exporter = samples_module.SampleExporter(self.root)
+        audio = np.zeros(16_000, dtype=np.float32)
+        first = exporter.save(audio, "first", RAW)
+        exporter.save(audio, "second", RAW)
+        before = (self.root / "metadata.tsv").read_bytes()
+
+        with mock.patch.object(
+            samples_module.os, "rename", side_effect=OSError("commit failed")
+        ), mock.patch.object(
+            samples_module.os, "replace", side_effect=OSError("commit failed")
+        ):
+            with self.assertRaises(samples_module.SampleExportError):
+                exporter.override(first, "fixed")
+
+        self.assertEqual((self.root / "metadata.tsv").read_bytes(), before)
+        self.assertEqual(
+            sorted(entry.name for entry in self.root.iterdir()),
+            sorted(["clips", "metadata.tsv", samples_module._LOCK_NAME]),
+        )
 
     def test_rejects_a_symlinked_dataset_root(self):
         outside = self.root / "outside"
