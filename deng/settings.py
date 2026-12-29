@@ -122,7 +122,13 @@ def save_settings(config_dir: Path, settings: AppSettings) -> Path:
 
 
 def canonical_sample_dir(raw_path: str | Path) -> Path:
-    """Return a canonical sample path without creating it or checking writability."""
+    """Return a canonical sample path without creating it or checking writability.
+
+    Ancestor components resolve in kernel order — each symlink resolves
+    before a later ``..`` applies — so ``/data/link/../clips`` lands beside
+    link's target, not beside the link. A final-component link is rejected
+    on the user's own path before anything follows it.
+    """
     text = str(raw_path).strip()
     if not text:
         raise SettingsError("Sample clips folder cannot be empty.")
@@ -130,11 +136,17 @@ def canonical_sample_dir(raw_path: str | Path) -> Path:
         raise SettingsError("Sample clips folder contains an invalid null byte.")
     expanded = _expand_user(text, "the sample clips folder")
     try:
-        candidate = Path(os.path.abspath(os.fspath(expanded)))
-    except OSError as exc:
+        resolved = Path(os.path.realpath(os.fspath(expanded)))
+    except (OSError, RuntimeError) as exc:
         raise SettingsError(f"Could not resolve the sample clips folder: {exc}") from exc
-    _reject_final_link(candidate)
-    canonical = _resolve_candidate(candidate)
+    final = expanded.name
+    if final and final not in {os.curdir, os.pardir}:
+        try:
+            parent_real = Path(os.path.realpath(os.fspath(expanded.parent)))
+        except (OSError, RuntimeError) as exc:
+            raise SettingsError(f"Could not resolve the sample clips folder: {exc}") from exc
+        _reject_final_link(parent_real / final)
+    canonical = _resolve_candidate(resolved)
     _reject_final_link(canonical)
     return canonical
 
