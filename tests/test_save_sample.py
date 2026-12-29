@@ -10,6 +10,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
+
 import numpy as np
 
 import deng.samples as samples_module
@@ -359,6 +364,34 @@ class SampleExporterTests(unittest.TestCase):
             sorted(["clips", "metadata.tsv", samples_module._LOCK_NAME]),
         )
 
+    @unittest.skipIf(fcntl is None, "fcntl is POSIX-only")
+    def test_override_fails_fast_when_the_dataset_lock_is_held(self):
+        exporter = samples_module.SampleExporter(self.root)
+        audio = np.zeros(16_000, dtype=np.float32)
+        result = exporter.save(audio, "first", RAW)
+        lock_path = self.root / samples_module._LOCK_NAME
+        errors = []
+
+        with lock_path.open("r+b") as external:
+            fcntl.flock(external, fcntl.LOCK_EX)
+
+            def attempt():
+                try:
+                    exporter.override(result, "fixed")
+                except Exception as exc:
+                    errors.append(exc)
+
+            thread = threading.Thread(target=attempt, daemon=True)
+            thread.start()
+            thread.join(timeout=1)
+            self.assertFalse(thread.is_alive(), "override blocked on a held lock")
+
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], samples_module.SampleExportError)
+        with (self.root / "metadata.tsv").open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle, delimiter="\t"))
+        self.assertEqual([row["sentence"] for row in rows], ["first"])
+
     def test_rejects_a_symlinked_dataset_root(self):
         outside = self.root / "outside"
         outside.mkdir()
@@ -576,6 +609,53 @@ class SaveSampleConcurrencyTests(unittest.TestCase):
             rows = list(csv.DictReader(handle, delimiter="\t"))
         self.assertEqual([row["sentence"] for row in rows], ["fixed sentence"])
         self.assertEqual(list((root / "clips").glob("*.wav")), [root / "clips" / "0001.wav"])
+
+    @unittest.skipIf(fcntl is None, "fcntl is POSIX-only")
+    def test_purge_stays_responsive_while_an_override_hits_a_held_lock(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        core = DengCore(
+            model=FakeModel(),
+            model_name="ct2-ckb-test",
+            recorder=FakeRecorder(),
+            player=lambda audio, rate: None,
+            copier=lambda text: True,
+        )
+        self.addCleanup(core.close)
+        core.toggle_record()
+        core.toggle_record()
+        deadline = time.monotonic() + 2
+        while core.status()["state"] != "review" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        core.consume_transcript()
+        exporter = samples_module.SampleExporter(root)
+        core.save_sample(core.action_token(), CORRECTED, RAW, exporter)
+        token = core.action_token()
+        errors = []
+
+        lock_path = root / samples_module._LOCK_NAME
+        with lock_path.open("r+b") as external:
+            fcntl.flock(external, fcntl.LOCK_EX)
+
+            def save_again():
+                try:
+                    core.save_sample(token, "fixed sentence", RAW, exporter)
+                except Exception as exc:
+                    errors.append(exc)
+
+            thread = threading.Thread(target=save_again, daemon=True)
+            thread.start()
+            thread.join(timeout=1)
+            self.assertFalse(thread.is_alive(), "override blocked on a held lock")
+
+            purge = threading.Thread(target=core.purge_private, daemon=True)
+            purge.start()
+            purge.join(timeout=1)
+            self.assertFalse(purge.is_alive(), "purge blocked behind a stalled override")
+
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], samples_module.SampleExportError)
 
     def test_stale_override_returns_conflict_without_writing(self):
         temp = tempfile.TemporaryDirectory()

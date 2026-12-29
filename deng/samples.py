@@ -135,7 +135,7 @@ class SampleExporter:
             raise
 
     @staticmethod
-    def _open_lock(root_fd: int) -> int:
+    def _open_lock(root_fd: int, *, blocking: bool = True) -> int:
         # Create-then-open: O_NOFOLLOW | O_CREAT on a missing file fails with
         # ENOENT on macOS, and O_EXCL keeps the create phase symlink-safe.
         try:
@@ -154,7 +154,8 @@ class SampleExporter:
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise SampleExportError(_SAVE_ERROR)
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+            fcntl.flock(fd, flags)
             return fd
         except Exception:
             os.close(fd)
@@ -399,7 +400,7 @@ class SampleExporter:
         return child
 
     @contextmanager
-    def _win_lock(self, root: Path) -> Iterator[Path]:
+    def _win_lock(self, root: Path, *, blocking: bool = True) -> Iterator[Path]:
         lock_path = root / _LOCK_NAME
         if lock_path.exists() or lock_path.is_symlink():
             info = os.lstat(lock_path)
@@ -410,7 +411,7 @@ class SampleExporter:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):
                 raise SampleExportError(_SAVE_ERROR)
-            _lock_windows_fd(fd)
+            _lock_windows_fd(fd, timeout_s=10.0 if blocking else 0.0)
             try:
                 yield root
             finally:
@@ -879,7 +880,9 @@ class SampleExporter:
 
     def _override_windows(self, result: SampleSave, sentence: str) -> SampleSave:
         root = self._verify_win_root()
-        with self._win_lock(root):
+        # Non-blocking: a busy dataset must fail fast so the caller's state
+        # lock is never held while waiting on another process.
+        with self._win_lock(root, blocking=False):
             clips_dir = self._open_win_clips(root)
             self._verify_win_wav(clips_dir, result)
             metadata_fd, _ = self._open_win_metadata(root, create=False)
@@ -900,7 +903,10 @@ class SampleExporter:
                 if os.name == "nt":
                     return self._override_windows(result, sentence)
                 with _owned_fd(self._open_root()) as root_fd:
-                    with _owned_fd(self._open_lock(root_fd)) as lock_fd:
+                    # Non-blocking: a busy dataset must fail fast so the
+                    # caller's state lock is never held while waiting on
+                    # another process.
+                    with _owned_fd(self._open_lock(root_fd, blocking=False)) as lock_fd:
                         try:
                             with _owned_fd(self._open_clips(root_fd)) as clips_fd:
                                 self._verify_wav(clips_fd, result)
