@@ -30,7 +30,7 @@ Qt 6 Widgets (DengWindow) -> DengController (signals and worker pool) -> DengCor
 ## Setup and run
 
 ```bash
-cd /home/jwty/My-projects-Vibe/deng
+cd deng
 uv venv --python 3.14 .venv
 uv pip install --python .venv/bin/python -r requirements-dev.txt
 .venv/bin/python -m deng
@@ -38,7 +38,7 @@ uv pip install --python .venv/bin/python -r requirements-dev.txt
 
 For a runtime-only environment, install `requirements.txt` instead of `requirements-dev.txt`.
 
-On Linux, `scripts/deng-desktop.sh` launches the Qt app against `../kurdish-asr` so it loads the newest `ct2-ckb*` checkpoint. `desktop/deng.desktop` installs to `~/.local/share/applications/deng.desktop` with the icon at `desktop/deng.png`.
+On Linux, `scripts/deng-desktop.sh` launches the Qt app against `../kurdish-asr` so it loads the newest `ct2-ckb*` checkpoint. `desktop/deng.desktop` installs to `~/.local/share/applications/deng.desktop` with the icon at `desktop/deng.png` (update `Exec=` if launching from a source checkout).
 
 ## Keyboard shortcuts
 

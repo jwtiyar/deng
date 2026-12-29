@@ -2,8 +2,7 @@
 Type=Application
 Name=Deng
 Comment=Sorani Kurdish dictation with the latest kurdish-asr checkpoint
-Exec=/home/jwty/My-projects-Vibe/deng/scripts/deng-desktop.sh
-Path=/home/jwty/My-projects-Vibe/deng
+Exec=deng
 Icon=deng
 StartupWMClass=deng
 Terminal=false
