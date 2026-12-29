@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,16 +24,63 @@ class AppSettings:
     share_samples_opt_in: bool = False
 
 
+def _expand_user(path: str | Path, description: str) -> Path:
+    candidate = Path(path)
+    if candidate.is_absolute():
+        return candidate
+    try:
+        return candidate.expanduser()
+    except RuntimeError as exc:
+        raise SettingsError(f"Could not resolve {description}: {exc}") from exc
+
+
+_WINDOWS_LINK_REPARSE_TAGS = frozenset({0xA000000C, 0xA0000003})
+
+
+def _is_link_or_reparse(info: os.stat_result) -> bool:
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    if os.name == "nt":
+        tag = getattr(info, "st_reparse_tag", None)
+        if tag is not None:
+            # Allow cloud-sync reparse tags, but reject symlinks and junctions.
+            return tag in _WINDOWS_LINK_REPARSE_TAGS
+        reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        return bool(getattr(info, "st_file_attributes", 0) & reparse_attr)
+    return False
+
+
+def _reject_final_link(path: Path) -> None:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise SettingsError(f"Cannot inspect folder {path}: {exc}") from exc
+    if _is_link_or_reparse(info):
+        raise SettingsError("Sample clips folder cannot be a symlink or junction.")
+
+
+def _resolve_candidate(path: Path) -> Path:
+    try:
+        return path.resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise SettingsError(f"Cannot resolve folder {path}: {exc}") from exc
+
+
 def settings_path(config_dir: Path) -> Path:
-    return Path(config_dir).expanduser() / SETTINGS_FILE
+    return _expand_user(config_dir, "the settings folder") / SETTINGS_FILE
 
 
 def load_settings(config_dir: Path) -> AppSettings:
     """Load settings from config_dir, falling back to defaults if missing or invalid."""
-    path = settings_path(config_dir)
-    if not path.is_file() or path.is_symlink():
+    try:
+        path = settings_path(config_dir)
+    except SettingsError:
         return AppSettings()
     try:
+        if not path.is_file() or path.is_symlink():
+            return AppSettings()
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return AppSettings()
@@ -51,7 +99,7 @@ def load_settings(config_dir: Path) -> AppSettings:
 
 def save_settings(config_dir: Path, settings: AppSettings) -> Path:
     """Atomically persist settings to config_dir/settings.json."""
-    root = Path(config_dir).expanduser()
+    root = _expand_user(config_dir, "the settings folder")
     root.mkdir(parents=True, exist_ok=True)
     target = root / SETTINGS_FILE
     payload = {
@@ -73,33 +121,66 @@ def save_settings(config_dir: Path, settings: AppSettings) -> Path:
     return target
 
 
-def validate_sample_dir(raw_path: str | Path) -> Path:
-    """Validate and ensure a writable, non-symlink sample export directory."""
+def canonical_sample_dir(raw_path: str | Path) -> Path:
+    """Return a canonical sample path without creating it or checking writability."""
     text = str(raw_path).strip()
     if not text:
         raise SettingsError("Sample clips folder cannot be empty.")
-    expanded = Path(text).expanduser()
-    if expanded.is_symlink():
-        raise SettingsError("Sample clips folder cannot be a symlink.")
-    candidate = Path(os.path.abspath(os.fspath(expanded)))
-    if candidate.exists() and not candidate.is_dir():
-        raise SettingsError(f"Not a directory: {candidate}")
+    if "\x00" in text:
+        raise SettingsError("Sample clips folder contains an invalid null byte.")
+    expanded = _expand_user(text, "the sample clips folder")
     try:
-        candidate.mkdir(parents=True, exist_ok=True)
+        candidate = Path(os.path.abspath(os.fspath(expanded)))
     except OSError as exc:
-        raise SettingsError(f"Cannot create folder {candidate}: {exc}") from exc
-    if candidate.is_symlink() or not candidate.is_dir():
-        raise SettingsError(f"Invalid folder: {candidate}")
-    if not os.access(candidate, os.W_OK | os.X_OK):
-        raise SettingsError(f"Folder is not writable: {candidate}")
-    return candidate
+        raise SettingsError(f"Could not resolve the sample clips folder: {exc}") from exc
+    _reject_final_link(candidate)
+    canonical = _resolve_candidate(candidate)
+    _reject_final_link(canonical)
+    return canonical
+
+
+def validate_sample_dir(raw_path: str | Path) -> Path:
+    """Return a writable canonical directory, rejecting a final-component link.
+
+    Ancestor links are resolved before creation and the canonical destination is
+    returned for persistence and export. A path that changes during validation is
+    rejected rather than silently redirecting a later save.
+    """
+    canonical = canonical_sample_dir(raw_path)
+    try:
+        if canonical.exists() and not canonical.is_dir():
+            raise SettingsError(f"Not a directory: {canonical}")
+    except OSError as exc:
+        raise SettingsError(f"Cannot inspect folder {canonical}: {exc}") from exc
+    try:
+        canonical.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise SettingsError(f"Cannot create folder {canonical}: {exc}") from exc
+    _reject_final_link(canonical)
+    resolved = _resolve_candidate(canonical)
+    if resolved != canonical:
+        raise SettingsError("Sample clips folder changed during validation.")
+    _reject_final_link(resolved)
+    try:
+        if not resolved.is_dir():
+            raise SettingsError(f"Invalid folder: {resolved}")
+    except OSError as exc:
+        raise SettingsError(f"Cannot inspect folder {resolved}: {exc}") from exc
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", prefix=".deng-write-", dir=str(resolved)
+        ) as probe:
+            probe.write(b"\0")
+    except OSError as exc:
+        raise SettingsError(f"Folder is not writable: {resolved}") from exc
+    return resolved
 
 
 def effective_sample_dir(settings: AppSettings, default_dir: Path) -> Path:
-    """Return the validated custom sample directory or default_dir."""
+    """Return the validated custom directory or the validated default directory."""
     if settings.sample_dir:
         try:
             return validate_sample_dir(settings.sample_dir)
         except SettingsError:
             pass
-    return Path(default_dir)
+    return validate_sample_dir(default_dir)

@@ -106,6 +106,22 @@ jobs:
         with:
           node-version: "24"
 
+      - name: Install Betterleaks
+        if: steps.check.outputs.configured == 'true'
+        env:
+          BETTERLEAKS_VERSION: "1.10.0"
+          BETTERLEAKS_SHA256: "9d9ad503cd5d80d18a939352266c3fcca52f10da9b83cd5cfe646989b13940fe"
+        run: |
+          set -euo pipefail
+          ARCHIVE="${RUNNER_TEMP}/betterleaks-${BETTERLEAKS_VERSION}.tar.gz"
+          DEST="${HOME}/.betterleaks/bin"
+          curl -fsSL --retry 3 -o "$ARCHIVE" \
+            "https://github.com/betterleaks/betterleaks/releases/download/v${BETTERLEAKS_VERSION}/betterleaks_${BETTERLEAKS_VERSION}_linux_x64.tar.gz"
+          printf '%s  %s\n' "$BETTERLEAKS_SHA256" "$ARCHIVE" | sha256sum -c -
+          mkdir -p "$DEST"
+          tar -xzf "$ARCHIVE" -C "$DEST" betterleaks
+          "${DEST}/betterleaks" version
+
       - name: Install AgentRun CLI
         if: steps.check.outputs.configured == 'true'
         env:
@@ -134,6 +150,7 @@ jobs:
           AGENTRUN_API_KEY: ${{ secrets.AGENTRUN_API_KEY }}
           AGENTRUN_BASE_URL: ${{ vars.AGENTRUN_BASE_URL || 'https://api.agentrun.ai/v2' }}
           AGENTRUN_REVIEW_AGENT_ID: ${{ vars.AGENTRUN_REVIEW_AGENT_ID || 'wc700a84f6c-deng-blood-pr-reviewer' }}
+          BETTERLEAKS_IGNORE_FILE: ""
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ matrix.pr.number }}
           PR_URL: ${{ matrix.pr.url }}
@@ -142,6 +159,7 @@ jobs:
           HEAD_SHA: ${{ matrix.pr.head_sha }}
         run: |
           set -euo pipefail
+          export BETTERLEAKS_BIN="${HOME}/.betterleaks/bin/betterleaks"
 
           MARKER="<!-- agentrun-pr-review -->"
           find_existing_comment() {
@@ -159,14 +177,13 @@ jobs:
             echo "::notice::PR #${PR_NUMBER} head moved (${HEAD_SHA::7} -> ${FETCHED_HEAD::7}); skipping stale review."
             exit 0
           fi
-          git diff "${BASE_SHA}...${HEAD_SHA}" -- . \
-            ':(exclude,glob)**/.env' ':(exclude,glob)**/.env.*' \
-            ':(exclude,glob)**/*.pem' ':(exclude,glob)**/*.key' ':(exclude,glob)**/*.p12' \
-            ':(exclude,glob)**/*.pfx' ':(exclude,glob)**/*.jks' \
-            ':(exclude,glob)**/*id_rsa*' ':(exclude,glob)**/*id_ed25519*' \
-            > /tmp/changes.raw.patch
+          # Scanner metadata is not reviewable and is never uploaded. Every
+          # other file, including ordinary configs and deleted lines, is scanned.
+          git --no-pager diff --no-ext-diff --no-textconv "${BASE_SHA}...${HEAD_SHA}" -- . \
+            ':(exclude,glob).betterleaksignore' \
+            > /tmp/changes.full.patch
 
-          if [[ ! -s /tmp/changes.raw.patch ]]; then
+          handle_empty_patch() {
             echo "No code changes to review; skipping." | tee -a "$GITHUB_STEP_SUMMARY"
             EXISTING_ID="$(find_existing_comment)"
             if [[ -n "$EXISTING_ID" ]]; then
@@ -175,28 +192,29 @@ jobs:
               gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${EXISTING_ID}" -F body=@/tmp/comment.md
             fi
             exit 0
+          }
+
+          if [[ ! -s /tmp/changes.full.patch ]]; then
+            handle_empty_patch
           fi
 
-          python3 - <<'PY'
-          import re
-          text = open("/tmp/changes.raw.patch", encoding="utf-8", errors="replace").read()
+          # Scan every added and deleted line before creating an upload.
+          bash scripts/scan-patch-secrets.sh /tmp/changes.full.patch
 
-          # Redact a multiline key block line by line so diff prefixes and hunk counts stay valid.
-          def redact_block(m):
-              lines = m.group(0).split("\n")
-              return "\n".join(["[REDACTED]"] + [l[:1] + "[REDACTED]" for l in lines[1:]])
+          git --no-pager diff --no-ext-diff --no-textconv "${BASE_SHA}...${HEAD_SHA}" -- . \
+            ':(exclude,glob).betterleaksignore' \
+            ':(exclude,glob)**/.env' ':(exclude,glob)**/.env.*' \
+            ':(exclude,glob)**/*.pem' ':(exclude,glob)**/*.key' ':(exclude,glob)**/*.p12' \
+            ':(exclude,glob)**/*.pfx' ':(exclude,glob)**/*.jks' \
+            ':(exclude,glob)**/*id_rsa*' ':(exclude,glob)**/*id_ed25519*' \
+            > /tmp/changes.patch
 
-          text = re.sub(
-              r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-              redact_block, text)
-          for pat in [
-              r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b",
-              r"\bAKIA[0-9A-Z]{16}\b",
-              r"\bsk-[A-Za-z0-9_-]{20,}\b",
-          ]:
-              text = re.sub(pat, "[REDACTED]", text)
-          open("/tmp/changes.patch", "w", encoding="utf-8").write(text)
-          PY
+          if [[ ! -s /tmp/changes.patch ]]; then
+            handle_empty_patch
+          fi
+
+          # Scan the exact filtered patch too; scanner errors never permit upload.
+          bash scripts/scan-patch-secrets.sh /tmp/changes.patch
 
           PATCH_FID="$(~/.agentrun/bin/agentrun files create \
             --base-url "$AGENTRUN_BASE_URL" \

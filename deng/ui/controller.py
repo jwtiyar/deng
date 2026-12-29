@@ -338,20 +338,22 @@ class DengController(QObject):
         if self.exporter is not None:
             return self.exporter.data_dir, default_dir
         settings = load_settings(user_data_dir())
-        return effective_sample_dir(settings, default_dir), default_dir
+        current_dir = Path(settings.sample_dir) if settings.sample_dir else default_dir
+        return current_dir, default_dir
 
     def set_sample_dir(self, path: Path) -> Path:
         validated = validate_sample_dir(path)
+        exporter = SampleExporter(validated)
         save_settings(user_data_dir(), AppSettings(sample_dir=str(validated), share_samples_opt_in=False))
-        self.exporter = SampleExporter(validated)
+        self.exporter = exporter
         self.feedback_changed.emit(f"Sample folder updated: {validated}")
         return validated
 
     def reset_sample_dir(self) -> Path:
-        default_dir = sample_data_dir(self._asr_root or user_data_dir())
-        default_dir.mkdir(parents=True, exist_ok=True)
+        default_dir = validate_sample_dir(sample_data_dir(self._asr_root or user_data_dir()))
+        exporter = SampleExporter(default_dir)
         save_settings(user_data_dir(), AppSettings(sample_dir=None, share_samples_opt_in=False))
-        self.exporter = SampleExporter(default_dir)
+        self.exporter = exporter
         self.feedback_changed.emit(f"Sample folder reset: {default_dir}")
         return default_dir
 

@@ -17,7 +17,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..settings import SettingsError, validate_sample_dir
+from ..samples import SampleExportError
+from ..settings import SettingsError, canonical_sample_dir, validate_sample_dir
 from .theme import FontFamilies
 from .widgets import ToggleSwitch
 
@@ -119,7 +120,8 @@ class SettingsDialog(QDialog):
             "Uploads are not active yet. When this option launches in a future update, "
             "it stays off by default. If you turn it on, saved clips (WAV, raw prediction, "
             "and your correction) will be uploaded to the Deng server to improve Sorani Kurdish "
-            "transcription. If left off, everything stays strictly on this device."
+            "transcription. Deng will not upload saved samples while this option is off. "
+            "Files in network or cloud-synchronized folders may still leave this device."
         )
         share_body.setObjectName("dialogBody")
         share_body.setWordWrap(True)
@@ -159,15 +161,21 @@ class SettingsDialog(QDialog):
         self.sample_dir_input.setText(str(self._default_sample_dir))
         self.error_label.hide()
 
+    def _is_default_folder(self, validated: Path) -> bool:
+        try:
+            return validated == canonical_sample_dir(self._default_sample_dir)
+        except (SettingsError, OSError, RuntimeError):
+            return False
+
     def _save(self) -> None:
         raw = self.sample_dir_input.text().strip()
         try:
             validated = validate_sample_dir(raw)
-            if validated.resolve() == self._default_sample_dir.resolve():
+            if self._is_default_folder(validated):
                 self._on_reset_sample_dir()
             else:
                 self._on_save_sample_dir(validated)
-        except SettingsError as exc:
+        except (SettingsError, SampleExportError) as exc:
             self.error_label.setText(str(exc))
             self.error_label.show()
             return
