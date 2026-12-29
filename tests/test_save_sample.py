@@ -121,6 +121,60 @@ class SampleExporterTests(unittest.TestCase):
                 clips = root / "clips"
                 self.assertEqual(list(clips.glob("*.wav")) if clips.exists() else [], [])
 
+    def test_override_updates_sentence_and_keeps_wav(self):
+        exporter = samples_module.SampleExporter(self.root)
+        audio = np.linspace(-1, 1, 16_000, dtype=np.float32)
+        result = exporter.save(audio, "first correction", RAW)
+        wav_bytes = (self.root / "clips" / result.filename).read_bytes()
+
+        updated = exporter.override(result, "  fixed  correction  ")
+
+        self.assertEqual(updated.filename, result.filename)
+        self.assertEqual(updated.relative_path, result.relative_path)
+        self.assertEqual(updated.total, result.total)
+        self.assertEqual((self.root / "clips" / result.filename).read_bytes(), wav_bytes)
+        with (self.root / "metadata.tsv").open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle, delimiter="\t"))
+        self.assertEqual([row["sentence"] for row in rows], ["fixed correction"])
+        self.assertEqual([row["path"] for row in rows], [result.relative_path])
+
+    def test_override_handle_supports_repeated_overrides(self):
+        exporter = samples_module.SampleExporter(self.root)
+        audio = np.zeros(16_000, dtype=np.float32)
+        result = exporter.save(audio, "first", RAW)
+
+        updated = exporter.override(result, "second")
+        exporter.override(updated, "third")
+
+        with (self.root / "metadata.tsv").open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle, delimiter="\t"))
+        self.assertEqual([row["sentence"] for row in rows], ["third"])
+        self.assertEqual(list((self.root / "clips").glob("*.wav")), [self.root / "clips" / "0001.wav"])
+
+    def test_override_fails_closed_when_the_saved_row_is_gone(self):
+        exporter = samples_module.SampleExporter(self.root)
+        audio = np.zeros(16_000, dtype=np.float32)
+        result = exporter.save(audio, "first", RAW)
+
+        exporter.rollback(result)
+
+        with self.assertRaises(samples_module.SampleExportError):
+            exporter.override(result, "fixed")
+        self.assertFalse((self.root / "clips" / result.filename).exists())
+
+    def test_override_fails_closed_when_metadata_is_replaced(self):
+        exporter = samples_module.SampleExporter(self.root)
+        audio = np.zeros(16_000, dtype=np.float32)
+        result = exporter.save(audio, "first", RAW)
+        before = (self.root / "metadata.tsv").read_bytes()
+
+        (self.root / "metadata.tsv").unlink()
+        (self.root / "metadata.tsv").write_bytes(before)
+
+        with self.assertRaises(samples_module.SampleExportError):
+            exporter.override(result, "fixed")
+        self.assertEqual((self.root / "metadata.tsv").read_bytes(), before)
+
     def test_rejects_a_symlinked_dataset_root(self):
         outside = self.root / "outside"
         outside.mkdir()
@@ -276,6 +330,45 @@ class SaveSampleConcurrencyTests(unittest.TestCase):
         self.assertFalse((root / "metadata.tsv").exists())
         clips = root / "clips"
         self.assertEqual(list(clips.glob("*.wav")) if clips.exists() else [], [])
+
+
+class SaveAgainTests(unittest.TestCase):
+    def test_save_again_updates_the_saved_sentence_in_place(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        core = DengCore(
+            model=FakeModel(),
+            model_name="ct2-ckb-test",
+            recorder=FakeRecorder(),
+            player=lambda audio, rate: None,
+            copier=lambda text: True,
+        )
+        self.addCleanup(core.close)
+        core.toggle_record()
+        core.toggle_record()
+        deadline = time.monotonic() + 2
+        while core.status()["state"] != "review" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(core.status()["state"], "review")
+        core.consume_transcript()
+        exporter = samples_module.SampleExporter(root)
+
+        first = core.save_sample(core.action_token(), CORRECTED, RAW, exporter)
+        self.assertTrue(first["saved"])
+        self.assertEqual(first["saved_sentence"], CORRECTED)
+
+        second = core.save_sample(core.action_token(), "fixed sentence", RAW, exporter)
+
+        self.assertTrue(second["saved"])
+        self.assertEqual(second["saved_path"], first["saved_path"])
+        self.assertEqual(second["saved_sentence"], "fixed sentence")
+        self.assertIn("Updated", second["notice"])
+        with (root / "metadata.tsv").open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle, delimiter="\t"))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["sentence"], "fixed sentence")
+        self.assertEqual(list((root / "clips").glob("*.wav")), [root / "clips" / "0001.wav"])
 
 
 if __name__ == "__main__":

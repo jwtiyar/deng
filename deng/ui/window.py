@@ -735,6 +735,7 @@ class DengWindow(QMainWindow):
         busy = bool(self._pending) or state in ("transcribing", "loading")
         recording = state == "recording"
         saved = bool(self._status.get("saved"))
+        saved_sentence = str(self._status.get("saved_sentence") or "")
         model_error = state == "error" and (
             str(self._status.get("notice") or "") == "Model unavailable"
             or str(self._status.get("error") or "").startswith("Model could not")
@@ -748,9 +749,9 @@ class DengWindow(QMainWindow):
             "can_save": (
                 state == "review"
                 and not busy
-                and not saved
                 and bool(self._corrected.strip())
                 and bool(self._raw.strip())
+                and (not saved or " ".join(self._corrected.split()) != saved_sentence)
             ),
             "can_clear": (
                 state in ("review", "error") or bool(self._corrected)
@@ -810,6 +811,9 @@ class DengWindow(QMainWindow):
         self.replay_button.setEnabled(flags["can_replay"])
         self.copy_button.setEnabled(flags["can_copy"])
         self.save_button.setEnabled(flags["can_save"])
+        self.save_button.set_label(
+            "Save again" if bool(self._status.get("saved")) and flags["can_save"] else "Save Sample"
+        )
         self.clear_button.setEnabled(flags["can_clear"])
 
         with QSignalBlocker(self.hotwords_switch):
@@ -864,7 +868,8 @@ class DengWindow(QMainWindow):
 
         if self._status.get("saved"):
             saved_path = self._status.get("saved_path") or "sample"
-            self.diff_saved.setText(f"saved · {saved_path}")
+            suffix = " · edited" if flags["can_save"] else ""
+            self.diff_saved.setText(f"saved · {saved_path}{suffix}")
         else:
             self.diff_saved.setText("not saved · Save Sample optional")
 

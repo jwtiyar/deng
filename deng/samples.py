@@ -706,3 +706,76 @@ class SampleExporter:
             raise
         except Exception as exc:
             raise SampleExportError(_SAVE_ERROR) from exc
+
+    def _override_metadata(
+        self, metadata: BinaryIO, result: SampleSave, sentence: str
+    ) -> SampleSave:
+        """Replace one verified row's sentence inside an open metadata file."""
+        _, _, identity = self._inspect_metadata(metadata)
+        if identity != result._metadata_identity:
+            raise SampleExportError(_SAVE_ERROR)
+        metadata.seek(0)
+        lines = metadata.readlines()
+        matches = [
+            index
+            for index, line in enumerate(lines[1:], start=1)
+            if line.split(b"\t", 1)[0].decode("utf-8") == result.relative_path
+            and hashlib.sha256(line).hexdigest() == result._row_digest
+        ]
+        if len(matches) != 1:
+            raise SampleExportError(_SAVE_ERROR)
+        index = matches[0]
+        columns = lines[index][:-1].decode("utf-8").split("\t")
+        if len(columns) != 4:
+            raise SampleExportError(_SAVE_ERROR)
+        normalized = self._validated_text(sentence, columns[3])
+        if normalized == columns[1]:
+            return result
+        replacement = (
+            f"{columns[0]}\t{normalized}\t{columns[2]}\t{columns[3]}\n"
+        ).encode("utf-8")
+        updated = lines[:index] + [replacement] + lines[index + 1 :]
+        metadata.seek(0)
+        metadata.writelines(updated)
+        metadata.truncate()
+        metadata.flush()
+        os.fsync(metadata.fileno())
+        info = os.fstat(metadata.fileno())
+        return SampleSave(
+            filename=result.filename,
+            relative_path=result.relative_path,
+            duration_s=result.duration_s,
+            total=result.total,
+            _metadata_existed=True,
+            _original_size=info.st_size,
+            _metadata_identity=_identity(info),
+            _wav_identity=result._wav_identity,
+            _row_digest=hashlib.sha256(replacement).hexdigest(),
+        )
+
+    def _override_windows(self, result: SampleSave, sentence: str) -> SampleSave:
+        root = self._verify_win_root()
+        with self._win_lock(root):
+            metadata_fd, _ = self._open_win_metadata(root, create=False)
+            with os.fdopen(metadata_fd, "r+b") as metadata:
+                return self._override_metadata(metadata, result, sentence)
+
+    def override(self, result: SampleSave, sentence: str) -> SampleSave:
+        """Update one committed row's corrected sentence, leaving its WAV intact."""
+        self._validate_result(result)
+        try:
+            with self._lock:
+                if os.name == "nt":
+                    return self._override_windows(result, sentence)
+                with _owned_fd(self._open_root()) as root_fd:
+                    with _owned_fd(self._open_lock(root_fd)) as lock_fd:
+                        try:
+                            metadata_fd, _ = self._open_metadata(root_fd, create=False)
+                            with os.fdopen(metadata_fd, "r+b") as metadata:
+                                return self._override_metadata(metadata, result, sentence)
+                        finally:
+                            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except SampleExportError:
+            raise
+        except Exception as exc:
+            raise SampleExportError(_SAVE_ERROR) from exc

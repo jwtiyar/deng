@@ -456,6 +456,13 @@ class TransportButton(QAbstractButton):
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.setAccessibleName(label)
 
+    def set_label(self, label: str) -> None:
+        if self._label != label:
+            self._label = label
+            self.setAccessibleName(label)
+            self.updateGeometry()
+            self.update()
+
     def sizeHint(self) -> QSize:
         return QSize(196 if self._horizontal else 96, 40 if self._horizontal else 54)
 

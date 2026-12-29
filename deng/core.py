@@ -86,6 +86,8 @@ class DengCore:
         self._raw_digest = ""
         self._saved = False
         self._saved_path: str | None = None
+        self._saved_sentence: str = ""
+        self._last_save_result: Any = None
         self._sample_count: int | None = None
         self._take_id = 0
         self._duration_s: float | None = None
@@ -106,6 +108,7 @@ class DengCore:
             "raw_prediction": self._raw_prediction,
             "saved": self._saved,
             "saved_path": self._saved_path,
+            "saved_sentence": self._saved_sentence,
             "sample_count": self._sample_count,
             "take_id": self._take_id,
             "duration_s": self._duration_s,
@@ -121,6 +124,8 @@ class DengCore:
         self._raw_digest = ""
         self._saved = False
         self._saved_path = None
+        self._saved_sentence = ""
+        self._last_save_result = None
         self._sample_count = None
         self._duration_s = None
         self._cpu_seconds = None
@@ -467,16 +472,18 @@ class DengCore:
         raw_prediction: str,
         exporter: Any,
     ) -> dict[str, Any]:
-        """Export one authorized take without retaining its raw transcript."""
+        """Export one authorized take, or update its saved sentence on re-save."""
         normalized = " ".join(sentence.split())
         with self._action_lock:
             with self._condition:
                 if token is None:
                     raise CoreError(403, "Native confirmation is required before saving.")
                 self._require_action_token_locked(token)
-                if self._state != "review" or self._last_audio is None:
+                if self._state != "review":
                     raise CoreError(409, "Record a clip before saving.")
-                if self._saved:
+                if not self._saved and self._last_audio is None:
+                    raise CoreError(409, "Record a clip before saving.")
+                if self._saved and self._last_save_result is None:
                     raise CoreError(409, "This take is already saved.")
                 if not normalized or len(normalized) > 8_000:
                     raise CoreError(422, "Corrected transcript is required.")
@@ -485,11 +492,20 @@ class DengCore:
                     raise CoreError(422, "Raw prediction does not match this take.")
                 generation = self._private_generation
                 take_id = self._take_id
-                audio = self._last_audio.copy()
+                previously_saved = self._saved
+                previous_result = self._last_save_result
+                audio = None if previously_saved else self._last_audio.copy()
 
             # The action lock prevents a new take during export. Purge remains
             # immediate and invalidates the generation without holding this lock.
-            result = exporter.save(audio, normalized, raw_prediction)
+            if previously_saved:
+                # The row update is verified against the saved handle and fails
+                # closed; a stale generation cannot un-apply it, so no rollback.
+                result = exporter.override(previous_result, normalized)
+                notice = f"Updated {result.filename} · {result.total} total"
+            else:
+                result = exporter.save(audio, normalized, raw_prediction)
+                notice = f"Saved {result.filename} · {result.total} total"
 
             with self._condition:
                 current = (
@@ -501,19 +517,23 @@ class DengCore:
                     self._saved = True
                     self._saved_path = result.relative_path
                     self._sample_count = result.total
-                    self._last_audio = None
-                    self._notice = f"Saved {result.filename} · {result.total} total"
+                    self._saved_sentence = normalized
+                    self._last_save_result = result
+                    if not previously_saved:
+                        self._last_audio = None
+                    self._notice = notice
                     self._error = ""
                     self._condition.notify_all()
                     status = self._status_locked()
             if not current:
-                try:
-                    exporter.rollback(result)
-                except Exception as exc:
-                    raise CoreError(
-                        409,
-                        "Save was cancelled, but cleanup failed. Check the dataset folder.",
-                    ) from exc
+                if not previously_saved:
+                    try:
+                        exporter.rollback(result)
+                    except Exception as exc:
+                        raise CoreError(
+                            409,
+                            "Save was cancelled, but cleanup failed. Check the dataset folder.",
+                        ) from exc
                 raise CoreError(409, _ACTION_CHANGED)
             return status
 
