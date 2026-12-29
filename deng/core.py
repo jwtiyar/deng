@@ -500,7 +500,8 @@ class DengCore:
             # immediate and invalidates the generation without holding this lock.
             if previously_saved:
                 # The row update is verified against the saved handle and fails
-                # closed; a stale generation cannot un-apply it, so no rollback.
+                # closed. It cannot be un-applied, so a stale generation is
+                # reported as a completed save rather than a cancellation.
                 result = exporter.override(previous_result, normalized)
                 notice = f"Updated {result.filename} · {result.total} total"
             else:
@@ -534,7 +535,12 @@ class DengCore:
                             409,
                             "Save was cancelled, but cleanup failed. Check the dataset folder.",
                         ) from exc
-                raise CoreError(409, _ACTION_CHANGED)
+                    raise CoreError(409, _ACTION_CHANGED)
+                # The override already committed the correction to the dataset;
+                # the intervening purge only cleared in-memory state. Report the
+                # completed save instead of claiming the action was cancelled.
+                with self._condition:
+                    return self._status_locked()
             return status
 
     def replay(self, token: CoreActionToken | None = None) -> dict[str, Any]:
