@@ -13,6 +13,7 @@ from PySide6.QtGui import QGuiApplication
 from ..audio import MicrophoneRecorder, load_whisper, play_audio
 from ..core import CoreError, DengCore
 from ..gguf import GgufWhisperAdapter
+from ..tinyasr import TinyAsrAdapter
 from ..model_store import (
     ModelEntry,
     delete_managed_model,
@@ -35,6 +36,8 @@ from ..settings import (
 
 
 def _load_model_entry(entry: ModelEntry) -> Any:
+    if entry.format == "tinyasr":
+        return TinyAsrAdapter(entry.path)
     if entry.format == "gguf":
         return GgufWhisperAdapter(entry.path)
     return load_whisper(entry.path)

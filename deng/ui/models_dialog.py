@@ -123,7 +123,7 @@ class ModelsDialog(QDialog):
         selected_row = 0
         for idx, entry in enumerate(entries):
             is_active = self._active_path is not None and entry.path.resolve() == self._active_path
-            badge = "GGUF" if entry.format == "gguf" else "CT2"
+            badge = {"gguf": "GGUF", "tinyasr": "TINYASR"}.get(entry.format, "CT2")
             source = "imported" if entry.managed else "workspace"
             active_tag = "  ·  ACTIVE" if is_active else ""
             text = f"{entry.name}   [{badge} · {format_size(entry.size_bytes)} · {source}]{active_tag}"

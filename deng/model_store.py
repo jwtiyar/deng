@@ -15,10 +15,11 @@ from typing import Literal
 
 from .models import _REQUIRED_FILES, _from_directory
 
-ModelFormat = Literal["ct2", "gguf"]
+ModelFormat = Literal["ct2", "gguf", "tinyasr"]
 
 _GGUF_MAGIC = b"GGUF"
 _GGUF_SUPPORTED_VERSIONS = (2, 3)
+_TZF_MAGIC = b"TZF"
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _ACTIVE_MODEL_FILE = "active_model.json"
 
@@ -76,6 +77,24 @@ def validate_ct2_dir(path: Path) -> Path:
             f"Invalid CTranslate2 folder: expected regular files ({needed}) in {path}."
         )
     return ckpt.path
+
+
+def validate_tzf_file(path: Path) -> Path:
+    """Validate a TinyASR TZF1-TZF9 file header and return its resolved path."""
+    candidate = Path(path).expanduser()
+    if candidate.is_symlink() or not candidate.is_file():
+        raise ModelStoreError(f"TinyASR model must be a regular local file: {path}")
+    resolved = candidate.resolve(strict=True)
+    if resolved.suffix.lower() != ".tzf":
+        raise ModelStoreError("Expected a .tzf TinyASR model file.")
+    try:
+        with resolved.open("rb") as fh:
+            header = fh.read(4)
+    except OSError as exc:
+        raise ModelStoreError(f"Could not read TinyASR file: {exc}") from exc
+    if len(header) < 4 or header[:3] != _TZF_MAGIC or not (ord("1") <= header[3] <= ord("9")):
+        raise ModelStoreError("Invalid TinyASR header (expected TZF1-TZF9).")
+    return resolved
 
 
 def validate_gguf_file(path: Path) -> Path:
@@ -263,6 +282,20 @@ def _scan_dir(root: Path, *, managed: bool, ct2_prefix: str | None = None) -> li
                         managed=managed,
                     )
                 )
+        elif item.is_file() and item.suffix.lower() == ".tzf":
+            try:
+                tzf_path = validate_tzf_file(item)
+            except ModelStoreError:
+                continue
+            entries.append(
+                ModelEntry(
+                    name=tzf_path.stem,
+                    format="tinyasr",
+                    path=tzf_path,
+                    size_bytes=tzf_path.stat().st_size,
+                    managed=managed,
+                )
+            )
         elif item.is_file() and item.suffix.lower() == ".gguf":
             try:
                 gguf_path = validate_gguf_file(item)
@@ -287,6 +320,12 @@ def list_models(models_dir: Path, asr_root: Path | None = None) -> list[ModelEnt
     for entry in _scan_dir(models_dir, managed=True):
         seen.add(entry.path.resolve())
         result.append(entry)
+    tinyasr_sub = Path(models_dir).expanduser() / "tinyasr-ku"
+    if tinyasr_sub.is_dir() and not tinyasr_sub.is_symlink():
+        for entry in _scan_dir(tinyasr_sub, managed=False):
+            if entry.format == "tinyasr" and entry.path.resolve() not in seen:
+                seen.add(entry.path.resolve())
+                result.append(entry)
     if asr_root is not None and asr_root.is_dir():
         for entry in _scan_dir(asr_root, managed=False, ct2_prefix="ct2-ckb"):
             if entry.path.resolve() not in seen:
@@ -337,6 +376,10 @@ def load_active_model(data_dir: Path) -> ModelEntry | None:
             name = resolved.name
         elif fmt == "gguf":
             resolved = validate_gguf_file(raw_path)
+            size = resolved.stat().st_size
+            name = resolved.stem
+        elif fmt == "tinyasr":
+            resolved = validate_tzf_file(raw_path)
             size = resolved.stat().st_size
             name = resolved.stem
         else:
