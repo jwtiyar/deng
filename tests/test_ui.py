@@ -20,6 +20,7 @@ from PySide6.QtWidgets import QApplication, QScrollArea
 
 from deng.core import DengCore
 from deng.model_store import ModelEntry
+from deng.provision import DownloadCancelled, download_tzf_model
 from deng.samples import SampleExporter
 from deng.ui.controller import DengController
 from deng.ui.dialogs import ClearConfirmDialog, CommandEntry, CommandPaletteDialog
@@ -713,8 +714,17 @@ class ModelsDialogDownloadTests(unittest.TestCase):
             on_refresh=lambda: ([], None),
             on_download=run,
         )
+        # Unconditional teardown: cancel any in-flight download and wait for
+        # its worker thread, so a failed assertion cannot leak a running thread
+        # (the dialog refuses to close while a download is active).
+        self.addCleanup(self._stop_downloads, dialog)
         self.addCleanup(dialog.close)
         return dialog
+
+    def _stop_downloads(self, dialog) -> None:
+        for event in dialog._cancel_events.values():
+            event.set()
+        _pump_until(self.app, lambda: not dialog._downloads)
 
     def _download_button(self, dialog, text):
         return next(b for b in dialog._download_buttons.values() if b.text() == text)
@@ -728,10 +738,14 @@ class ModelsDialogDownloadTests(unittest.TestCase):
 
         def fake_run(preset, progress, should_cancel=None):
             started.set()
-            progress(0.4, "Downloading test model")
-            while not should_cancel():
+            while True:
+                if should_cancel():
+                    # One last report after cancellation was requested: the
+                    # dialog must not let it overwrite the cancel notice.
+                    progress(0.4, "Downloading test model")
+                    raise DownloadCancelled()
+                progress(0.4, "Downloading test model")
                 time.sleep(0.01)
-            raise DownloadCancelled()
 
         dialog = self._dialog(fake_run)
         dialog.show()
@@ -749,6 +763,8 @@ class ModelsDialogDownloadTests(unittest.TestCase):
             _pump_until(self.app, lambda: not dialog._downloads),
             "download bookkeeping must clear after cancel",
         )
+        # Wind-down progress must never have overwritten the cancel state.
+        self.assertNotIn("%", dialog.status_label.text())
         self.assertIn("cancel", dialog.status_label.text().lower())
         self.assertFalse(dialog.progress_bar.isVisible())
         self.assertEqual(self._download_button(dialog, "Download").isEnabled(), True)
@@ -782,6 +798,64 @@ class ModelsDialogDownloadTests(unittest.TestCase):
         )
         self.assertFalse(dialog.progress_bar.isVisible())
         self.assertIn("complete", dialog.status_label.text().lower())
+
+
+class ProvisionCancelTests(unittest.TestCase):
+    """Cancellation checkpoints in the real download routines (mocked network)."""
+
+    def _fake_response(self, chunks):
+        class _Resp:
+            def __init__(self, chunk_data):
+                self.headers = {"Content-Length": str(sum(len(c) for c in chunk_data))}
+                self._chunks = list(chunk_data)
+
+            def read(self, size=-1):  # noqa: ARG002 - urllib API shape
+                return self._chunks.pop(0) if self._chunks else b""
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        return _Resp(chunks)
+
+    @mock.patch("deng.provision.validate_tzf_file")
+    @mock.patch("deng.provision.urllib.request.urlopen")
+    def test_tzf_cancel_before_install_commits_nothing(self, urlopen, validate):
+        chunks = [b"TZ" + b"a" * 4096, b"b" * 4096]
+        urlopen.return_value = self._fake_response(chunks)
+        checks = iter([False, False, False, True])  # loop x2, unpack skip, install
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "models" / "tinyasr-ku" / "ku.tzf"
+            dest.parent.mkdir(parents=True)
+            with self.assertRaises(DownloadCancelled):
+                download_tzf_model(
+                    "http://example/ku.tzf",
+                    dest,
+                    progress=lambda frac, msg: None,
+                    should_cancel=lambda: next(checks),
+                )
+            self.assertFalse(dest.exists())
+            self.assertEqual(list(dest.parent.iterdir()), [])
+            # Validation is read-only and runs before the final checkpoint.
+            validate.assert_called_once()
+
+    @mock.patch("deng.provision.urllib.request.urlopen")
+    def test_tzf_cancel_during_transfer_aborts_cleanly(self, urlopen):
+        urlopen.return_value = self._fake_response([b"TZ" + b"a" * 4096])
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "models" / "tinyasr-ku" / "ku.tzf"
+            dest.parent.mkdir(parents=True)
+            with self.assertRaises(DownloadCancelled):
+                download_tzf_model(
+                    "http://example/ku.tzf",
+                    dest,
+                    progress=lambda frac, msg: None,
+                    should_cancel=lambda: True,  # checked before the first chunk
+                )
+            self.assertFalse(dest.exists())
+            self.assertEqual(list(dest.parent.iterdir()), [])
 
 
 if __name__ == "__main__":

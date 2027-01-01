@@ -242,6 +242,8 @@ def download_model(
                     if total:
                         throttled(0.9 * downloaded / total, "Downloading Sorani ASR model")
         throttled(0.92, "Extracting model")
+        if cancelled():
+            raise DownloadCancelled()
         extract_dir = Path(tmp) / "extracted"
         extract_dir.mkdir()
         with zipfile.ZipFile(archive) as bundle:
@@ -257,6 +259,8 @@ def download_model(
             # Archive may contain the checkpoint files at its root.
             flat = _from_directory(extract_dir)
             if flat is not None:
+                if cancelled():
+                    raise DownloadCancelled()
                 target = dest_root / "ct2-ckb"
                 if target.exists():
                     shutil.rmtree(target)
@@ -269,6 +273,8 @@ def download_model(
                 "Model archive did not contain a valid ct2-ckb checkpoint"
             )
         source = max(valid, key=lambda p: len(p.parts))
+        if cancelled():
+            raise DownloadCancelled()
         target = dest_root / source.name
         if target.exists():
             shutil.rmtree(target)
@@ -314,6 +320,8 @@ def download_tzf_model(
                     if total:
                         report(0.9 * downloaded / total, "Downloading TinyASR model")
         if head == b"\x1f\x8b":
+            if should_cancel is not None and should_cancel():
+                raise DownloadCancelled()
             report(0.92, "Unpacking TinyASR model")
             fd2, out_name = tempfile.mkstemp(
                 prefix=".deng-tzf-", suffix=".tzf", dir=dest_path.parent
@@ -330,6 +338,9 @@ def download_tzf_model(
                 raise
         report(0.97, "Validating TinyASR model")
         validate_tzf_file(candidate)
+        # Last cooperative checkpoint: after this the model is committed.
+        if should_cancel is not None and should_cancel():
+            raise DownloadCancelled()
         report(0.99, "Installing TinyASR model")
         os.replace(candidate, dest_path)
     except Exception:

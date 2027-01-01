@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, Qt, QThread, QTimer, Slot
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -39,32 +39,44 @@ _CANCELLED_MARK = "__cancelled__"
 
 
 class _DownloadWorker(QObject):
-    """Runs a preset download off the GUI thread and reports back via signals."""
+    """Runs a preset download off the GUI thread.
 
-    progress = Signal(float, str)
-    finished_ok = Signal()
-    failed = Signal(str)
+    Results are appended to a lock-guarded queue that the dialog drains from
+    the GUI thread, instead of relying on cross-thread signal delivery.
+    """
 
     def __init__(self, preset: ModelPreset, run, cancel_event: threading.Event) -> None:
         super().__init__()
         self._preset = preset
         self._run = run
         self._cancel_event = cancel_event
+        self._lock = threading.Lock()
+        self._events: list[tuple] = []
+
+    def _emit(self, event: tuple) -> None:
+        with self._lock:
+            self._events.append(event)
+
+    def take_events(self) -> list[tuple]:
+        """Return and clear pending events (drained on the GUI thread)."""
+        with self._lock:
+            events = self._events
+            self._events = []
+            return events
+
+    def _progress(self, frac: float, msg: str) -> None:
+        self._emit(("progress", frac, msg))
 
     @Slot()
     def run(self) -> None:
         try:
-            self._run(
-                self._preset,
-                lambda frac, msg: self.progress.emit(frac, msg),
-                self._cancel_event.is_set,
-            )
+            self._run(self._preset, self._progress, self._cancel_event.is_set)
         except DownloadCancelled:
-            self.failed.emit(_CANCELLED_MARK)
+            self._emit(("done", _CANCELLED_MARK))
         except Exception as exc:  # noqa: BLE001 - surfaced verbatim to the UI
-            self.failed.emit(f"{type(exc).__name__}: {exc}")
+            self._emit(("done", f"{type(exc).__name__}: {exc}"))
         else:
-            self.finished_ok.emit()
+            self._emit(("done", None))
 
 
 class ModelsDialog(QDialog):
@@ -109,6 +121,8 @@ class ModelsDialog(QDialog):
         self._download_buttons: dict[str, QPushButton] = {}
         self._list_height_boost = 0
         self._keep_selection_visible = True
+        self._cancel_pending = False
+        self._download_timer: QTimer | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 18)
@@ -415,6 +429,7 @@ class ModelsDialog(QDialog):
             event = self._cancel_events.get(preset.id)
             if event is not None:
                 event.set()
+                self._cancel_pending = True
                 self._set_status("Cancelling download…")
             return
         self._start_download(preset)
@@ -428,19 +443,35 @@ class ModelsDialog(QDialog):
         worker = _DownloadWorker(preset, self._on_download, cancel_event)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
-        worker.progress.connect(self._on_download_progress)
-        worker.finished_ok.connect(lambda pid=preset.id: self._download_done(pid, None))
-        worker.failed.connect(lambda err, pid=preset.id: self._download_done(pid, err))
         thread.finished.connect(worker.deleteLater)
-        # Hold a strong reference: PySide6 signal connections are weak, so the
-        # worker would be collected before its slot ever runs otherwise.
         self._downloads[preset.id] = thread
         self._cancel_events[preset.id] = cancel_event
         self._workers[preset.id] = worker
+        if self._download_timer is None:
+            self._download_timer = QTimer(self)
+            self._download_timer.setInterval(50)
+            self._download_timer.timeout.connect(self._drain_download_events)
+        if not self._download_timer.isActive():
+            self._download_timer.start()
         self._refresh_download_buttons()
         thread.start()
 
-    def _on_download_progress(self, frac: float, msg: str) -> None:
+    def _drain_download_events(self) -> None:
+        """Apply queued worker events in FIFO order on the GUI thread."""
+        for preset_id, worker in list(self._workers.items()):
+            for event in worker.take_events():
+                if event[0] == "progress":
+                    self._apply_download_progress(event[1], event[2])
+                else:
+                    self._download_done(preset_id, event[1])
+        if not self._downloads:
+            if self._download_timer is not None:
+                self._download_timer.stop()
+
+    def _apply_download_progress(self, frac: float, msg: str) -> None:
+        if self._cancel_pending:
+            # Late progress must not overwrite the cancellation notice.
+            return
         self.progress_bar.show()
         self.progress_bar.setValue(int(frac * 100))
         self._set_status(f"{msg} ({frac:.0%})")
@@ -449,6 +480,7 @@ class ModelsDialog(QDialog):
         thread = self._downloads.pop(preset_id, None)
         self._cancel_events.pop(preset_id, None)
         self._workers.pop(preset_id, None)
+        self._cancel_pending = False
         if thread is not None:
             thread.quit()
             thread.wait(5000)
