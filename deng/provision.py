@@ -1,21 +1,131 @@
-"""Locate or download the CTranslate2 checkpoint for packaged installs."""
+"""Locate or download the CTranslate2 checkpoint and TinyASR models."""
 
 from __future__ import annotations
 
+import gzip
 import os
 import shutil
 import sys
 import tempfile
 import urllib.request
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 
+from .model_store import validate_tzf_file
 from .models import Checkpoint, _from_directory
 
 DEFAULT_MODEL_URL = (
     "https://github.com/jwtiyar/deng/releases/download/model-v3/"
     "deng-model-ct2-ckb.zip"
 )
+_TINYASR_KU_URL = (
+    "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/ku.tzf.gz"
+)
+_TINYASR_CKB_SHORT_URL = (
+    "https://github.com/jwtiyar/deng/releases/download/models-tinyasr-v1/ckb-short.tzf.gz"
+)
+_TINYASR_BLEND_URL = (
+    "https://github.com/jwtiyar/deng/releases/download/models-tinyasr-v1/"
+    "ku-blend-0.85.tzf.gz"
+)
+
+
+@dataclass(frozen=True)
+class ModelPreset:
+    """A downloadable model advertised in the Models tab."""
+
+    id: str
+    name: str
+    format: str  # "ct2" or "tinyasr"
+    size_label: str
+    description: str
+    filename: str = ""
+    url: str = ""
+
+
+MODEL_CATALOG: tuple[ModelPreset, ...] = (
+    ModelPreset(
+        id="ct2-ckb",
+        name="Whisper Small CKB",
+        format="ct2",
+        size_label="~215 MB",
+        description=(
+            "Best for accuracy on long recordings & meetings; slower on CPU."
+        ),
+        url=DEFAULT_MODEL_URL,
+    ),
+    ModelPreset(
+        id="ku",
+        name="TinyASR ku (Telegram)",
+        format="tinyasr",
+        size_label="~37 MB",
+        description=(
+            "Fastest (~33x realtime). Best on long Sorani speech and rare words; "
+            "can drop short greetings."
+        ),
+        filename="ku.tzf",
+        url=_TINYASR_KU_URL,
+    ),
+    ModelPreset(
+        id="ckb-short",
+        name="TinyASR ckb-short (Fine-tuned)",
+        format="tinyasr",
+        size_label="~37 MB",
+        description=(
+            "Fastest (~33x realtime). Best for short phrases & greetings; "
+            "minor drift on rare words."
+        ),
+        filename="ckb-short.tzf",
+        url=_TINYASR_CKB_SHORT_URL,
+    ),
+    ModelPreset(
+        id="ku-blend-0.85",
+        name="TinyASR ku-blend-0.85 (Soup)",
+        format="tinyasr",
+        size_label="~37 MB",
+        description=(
+            "Fastest (~33x realtime). Best all-rounder — keeps short-phrase fixes "
+            "and improves medium/long sentences."
+        ),
+        filename="ku-blend-0.85.tzf",
+        url=_TINYASR_BLEND_URL,
+    ),
+)
+
+
+def preset_dest_path(preset: ModelPreset, models_dir: Path) -> Path:
+    """Local install target for a catalog preset inside models_dir."""
+    models_dir = Path(models_dir)
+    if preset.format == "tinyasr":
+        return models_dir / "tinyasr-ku" / preset.filename
+    return models_dir / preset.id
+
+
+def preset_installed(
+    preset: ModelPreset,
+    models_dir: Path,
+    asr_root: Path | None = None,
+) -> bool:
+    """Check whether a catalog preset is already available locally."""
+    models_dir = Path(models_dir)
+    if preset.format == "tinyasr":
+        return preset_dest_path(preset, models_dir).is_file()
+    if _from_directory(preset_dest_path(preset, models_dir)) is not None:
+        return True
+    return asr_root is not None and has_checkpoint(Path(asr_root))
+
+
+def describe_model_entry(name: str, path: Path | None = None) -> str:
+    """Return the catalog "best for" description for an installed model, or ""."""
+    file_name = Path(path).name if path is not None else ""
+    for preset in MODEL_CATALOG:
+        if preset.format == "tinyasr":
+            if name == Path(preset.filename).stem or file_name == preset.filename:
+                return preset.description
+        elif name.startswith(preset.id):
+            return preset.description
+    return ""
 
 
 def is_frozen() -> bool:
@@ -157,6 +267,64 @@ def download_model(
             raise FileNotFoundError("Extracted checkpoint failed validation")
         throttled(1.0, "Model ready")
         return checkpoint
+
+
+def download_tzf_model(
+    url: str,
+    dest_path: Path,
+    progress=None,
+) -> Path:
+    """Download a TinyASR .tzf(.gz) model and install it atomically at dest_path."""
+    dest_path = Path(dest_path)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    report = progress or (lambda frac, msg: _report(frac, msg))
+    fd, tmp_name = tempfile.mkstemp(prefix=".deng-tzf-", suffix=".tzf", dir=dest_path.parent)
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    candidate = tmp_path
+    try:
+        report(0.0, "Downloading TinyASR model")
+        head = b""
+        with urllib.request.urlopen(url, timeout=60) as response:
+            total = int(response.headers.get("Content-Length") or 0)
+            downloaded = 0
+            with tmp_path.open("wb") as out:
+                while True:
+                    chunk = response.read(1 << 20)
+                    if not chunk:
+                        break
+                    if not head:
+                        head = chunk[:2]
+                    out.write(chunk)
+                    downloaded += len(chunk)
+                    if total:
+                        report(0.9 * downloaded / total, "Downloading TinyASR model")
+        if head == b"\x1f\x8b":
+            report(0.92, "Unpacking TinyASR model")
+            fd2, out_name = tempfile.mkstemp(
+                prefix=".deng-tzf-", suffix=".tzf", dir=dest_path.parent
+            )
+            os.close(fd2)
+            unpacked = Path(out_name)
+            try:
+                with gzip.open(tmp_path, "rb") as src, unpacked.open("wb") as out:
+                    shutil.copyfileobj(src, out, length=1 << 20)
+                tmp_path.unlink()
+                candidate = unpacked
+            except Exception:
+                unpacked.unlink(missing_ok=True)
+                raise
+        report(0.97, "Validating TinyASR model")
+        validate_tzf_file(candidate)
+        report(0.99, "Installing TinyASR model")
+        os.replace(candidate, dest_path)
+    except Exception:
+        candidate.unlink(missing_ok=True)
+        if candidate != tmp_path:
+            tmp_path.unlink(missing_ok=True)
+        raise
+    report(1.0, "TinyASR model ready")
+    return dest_path
 
 
 def ensure_checkpoint(

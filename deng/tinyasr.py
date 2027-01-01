@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import struct
 import subprocess
 import tempfile
 import wave
@@ -40,6 +41,60 @@ def find_tinyasr_cli() -> Path | None:
         if local.is_file() and os.access(local, os.X_OK):
             return local
     return None
+
+
+DEFAULT_TZF_LANG = "ku-Sorani"
+_TZF_HEADER_PREFIX_LIMIT = 64 * 1024
+
+
+def _tzf7_lang_entries(data: bytes) -> dict[str, str]:
+    """Parse lang.* text entries from a bounded TZF7 header prefix."""
+    lang: dict[str, str] = {}
+    if len(data) < 8 or data[:4] != b"TZF7":
+        return lang
+    offset = 4
+    try:
+        (cfg_count,) = struct.unpack_from("<I", data, offset)
+        offset += 4
+        for _ in range(cfg_count):
+            (key_len,) = struct.unpack_from("<H", data, offset)
+            offset += 2 + key_len + 4  # key + int32 value
+            if offset > len(data):
+                return {}
+        (text_count,) = struct.unpack_from("<I", data, offset)
+        offset += 4
+        for _ in range(text_count):
+            (key_len,) = struct.unpack_from("<H", data, offset)
+            offset += 2
+            if offset + key_len > len(data):
+                return {}
+            key = data[offset : offset + key_len].decode("utf-8")
+            offset += key_len
+            (val_len,) = struct.unpack_from("<H", data, offset)
+            offset += 2
+            if offset + val_len > len(data):
+                return {}
+            value = data[offset : offset + val_len].decode("utf-8")
+            offset += val_len
+            if key.startswith("lang."):
+                lang[key] = value
+    except (struct.error, UnicodeDecodeError):
+        return {}
+    return lang
+
+
+def detect_tzf_lang(model_path: Path) -> str:
+    """Detect the tinyasr-cli --lang value from a TZF7 model's text header.
+
+    Falls back to "ku-Sorani" for non-TZF7, truncated, or malformed files.
+    """
+    try:
+        with Path(model_path).open("rb") as fh:
+            data = fh.read(_TZF_HEADER_PREFIX_LIMIT)
+    except OSError:
+        return DEFAULT_TZF_LANG
+    lang = _tzf7_lang_entries(data)
+    return lang.get("lang.1") or lang.get("lang.0") or DEFAULT_TZF_LANG
 
 
 def extract_transcript_text(stdout: str) -> str:
@@ -96,7 +151,7 @@ class TinyAsrAdapter:
                     "--model",
                     str(self.model_path),
                     "--lang",
-                    os.environ.get("DENG_TINYASR_LANG", "ku-Sorani"),
+                    os.environ.get("DENG_TINYASR_LANG") or detect_tzf_lang(self.model_path),
                     str(wav_path),
                 ],
                 check=False,

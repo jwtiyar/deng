@@ -965,16 +965,20 @@ class DengWindow(QMainWindow):
         if flags["busy"] or flags["recording"]:
             return
         entries, active_path = self.controller.list_available_models()
+        models_dir, asr_root = self.controller.models_paths()
         dialog = ModelsDialog(
             entries=entries,
             active_path=active_path,
             fonts=self._fonts,
+            models_dir=models_dir,
+            asr_root=asr_root,
             on_import_ct2_dir=self.controller.import_ct2_folder,
             on_import_ct2_zip=self.controller.import_ct2_archive,
             on_import_gguf=self.controller.import_gguf,
             on_use=self.controller.switch_model,
             on_delete=self.controller.delete_model,
             on_refresh=self.controller.list_available_models,
+            on_download=self.controller.download_preset,
             parent=self,
         )
         dialog.exec()
