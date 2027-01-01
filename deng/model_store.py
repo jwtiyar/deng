@@ -349,6 +349,10 @@ def delete_managed_model(
     # Lexical absolute normalization (no symlink resolution): a relative
     # store root and an absolute entry path must still compare correctly,
     # or the symlink-component walk below would be skipped.
+    if ".." in Path(str(models_dir)).parts or ".." in Path(str(entry.path)).parts:
+        # Parent traversal can skip the symlink-component walk after
+        # normalization and delete a different file than the entry names.
+        raise ModelStoreError("Refusing to delete a path with parent traversal.")
     raw_root = Path(os.path.abspath(os.path.expanduser(str(models_dir))))
     raw_target = Path(os.path.abspath(os.path.expanduser(str(entry.path))))
     if raw_target.is_symlink():

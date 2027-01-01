@@ -364,13 +364,15 @@ class CommitInstallTests(unittest.TestCase):
             src = root / "new-ckpt"
             src.mkdir()
             (src / "model.bin").write_bytes(b"new")
-            _commit_install(src, target, copy_source=False)
+            _commit_install(src, target)
             self.assertEqual((target / "model.bin").read_bytes(), b"new")
             self.assertFalse((root / "ct2-ckb.deng-old").exists())
 
-    def test_failed_install_restores_previous_model(self) -> None:
+    @mock.patch("deng.provision.shutil.copytree")
+    def test_failed_install_restores_previous_model(self, copytree) -> None:
         from deng.provision import _commit_install
 
+        copytree.side_effect = OSError("simulated copy failure")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             target = root / "ct2-ckb"
@@ -378,17 +380,55 @@ class CommitInstallTests(unittest.TestCase):
             (target / "model.bin").write_bytes(b"old")
             src = root / "new-ckpt"
             src.mkdir()
-            unreadable = src / "model.bin"
-            unreadable.write_bytes(b"new")
-            unreadable.chmod(0o000)
-            try:
-                with self.assertRaises((shutil.Error, PermissionError)):
-                    _commit_install(src, target, copy_source=True)
-            finally:
-                unreadable.chmod(0o644)
+            (src / "model.bin").write_bytes(b"new")
+            with self.assertRaises(OSError):
+                _commit_install(src, target)
             # The previous model must be back in place.
             self.assertEqual((target / "model.bin").read_bytes(), b"old")
             self.assertFalse((root / "ct2-ckb.deng-old").exists())
+            # No staging leftovers.
+            self.assertEqual(list(root.glob(".deng-new-*")), [])
+
+    def test_interrupted_swap_is_recovered_on_next_install(self) -> None:
+        from deng.provision import _commit_install
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "ct2-ckb"
+            target.mkdir()
+            (target / "model.bin").write_bytes(b"old")
+            # Simulate a swap interrupted between the two renames: the
+            # previous model is only in the backup, target is gone.
+            os.rename(target, root / "ct2-ckb.deng-old")
+            (root / ".deng-new-interrupted").mkdir()
+            src = root / "new-ckpt"
+            src.mkdir()
+            (src / "model.bin").write_bytes(b"new")
+            _commit_install(src, target)
+            # The interrupted installation recovered the previous model,
+            # then installed the new one, and left nothing behind.
+            self.assertEqual((target / "model.bin").read_bytes(), b"new")
+            self.assertFalse((root / "ct2-ckb.deng-old").exists())
+            self.assertEqual(list(root.glob(".deng-new-*")), [])
+
+    def test_delete_parent_traversal_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            models_dir = Path(tmp) / "managed"
+            models_dir.mkdir()
+            link = models_dir / "link"
+            link.mkdir()
+            victim = models_dir / "real-model.tzf"
+            _write_tzf(victim)
+            entry = ModelEntry(
+                name="ku",
+                format="tinyasr",
+                path=models_dir / "link" / ".." / "real-model.tzf",
+                size_bytes=68,
+                managed=False,
+            )
+            with self.assertRaises(ModelStoreError):
+                delete_managed_model(entry, models_dir)
+            self.assertTrue(victim.exists())
 
 
 if __name__ == "__main__":
