@@ -54,7 +54,7 @@ On Linux, `scripts/deng-desktop.sh` launches the Qt app against `../kurdish-asr`
 
 ## Models
 
-The in-app **Models** dialog lists every offline model with one-click download, unpacking, and switching. Descriptions are backed by a held-out WER/CER evaluation (tables and methodology: [Hugging Face `jwtiyar/tinyasr-ckb`](https://huggingface.co/jwtiyar/tinyasr-ckb)).
+The in-app **Models** dialog lists every offline model with download, unpacking, and switching. Descriptions are backed by a held-out WER/CER evaluation (tables and methodology: [Hugging Face `jwtiyar/tinyasr-ckb`](https://huggingface.co/jwtiyar/tinyasr-ckb)).
 
 | Model | Size | Best for |
 |---|---|---|
