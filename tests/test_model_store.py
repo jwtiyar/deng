@@ -13,6 +13,7 @@ import numpy as np
 
 from deng.gguf import GgufWhisperAdapter
 from deng.model_store import (
+    ModelEntry,
     ModelStoreError,
     delete_managed_model,
     import_ct2_dir,
@@ -163,6 +164,24 @@ class ModelStoreTests(unittest.TestCase):
             with self.assertRaises(ModelStoreError):
                 delete_managed_model(outside_entry, models_dir)
             self.assertTrue(outside.exists())
+
+    def test_delete_directory_containing_active_model_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            models_dir = Path(tmp) / "managed"
+            models_dir.mkdir()
+            outer = models_dir / "ct2-bundle"
+            _write_ct2(outer / "ct2-ckb")
+            outer_entry = ModelEntry(
+                name="ct2-bundle",
+                format="ct2",
+                path=outer,
+                size_bytes=64,
+                managed=True,
+            )
+            active_inside = outer / "ct2-ckb" / "model.bin"
+            with self.assertRaises(ModelStoreError):
+                delete_managed_model(outer_entry, models_dir, active_path=active_inside)
+            self.assertTrue(active_inside.exists())
 
     def test_gguf_adapter_invokes_cli_and_cleans_wav(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
