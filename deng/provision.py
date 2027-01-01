@@ -51,7 +51,8 @@ MODEL_CATALOG: tuple[ModelPreset, ...] = (
         format="ct2",
         size_label="~215 MB",
         description=(
-            "Best for accuracy on long recordings & meetings; slower on CPU."
+            "Best accuracy on short read speech; slower on CPU. Degrades on "
+            "long recordings — prefer a TinyASR model for long audio."
         ),
         url=DEFAULT_MODEL_URL,
     ),
@@ -61,8 +62,8 @@ MODEL_CATALOG: tuple[ModelPreset, ...] = (
         format="tinyasr",
         size_label="~37 MB",
         description=(
-            "Fastest (~33x realtime). Best on long Sorani speech and rare words; "
-            "can drop short greetings."
+            "Fastest. Best TinyASR for read speech & rare words; can drop "
+            "short greetings."
         ),
         filename="ku.tzf",
         url=_TINYASR_KU_URL,
@@ -73,8 +74,8 @@ MODEL_CATALOG: tuple[ModelPreset, ...] = (
         format="tinyasr",
         size_label="~37 MB",
         description=(
-            "Fastest (~33x realtime). Best for short phrases & greetings; "
-            "minor drift on rare words."
+            "Fastest. Best for very short greetings; some drift on read "
+            "speech & rare words."
         ),
         filename="ckb-short.tzf",
         url=_TINYASR_CKB_SHORT_URL,
@@ -85,8 +86,8 @@ MODEL_CATALOG: tuple[ModelPreset, ...] = (
         format="tinyasr",
         size_label="~37 MB",
         description=(
-            "Fastest (~33x realtime). Best all-rounder — keeps short-phrase fixes "
-            "and improves medium/long sentences."
+            "Fastest. Best all-rounder for dictation & long audio (lowest WER "
+            "on 4-min streams); small read-speech cost."
         ),
         filename="ku-blend-0.85.tzf",
         url=_TINYASR_BLEND_URL,

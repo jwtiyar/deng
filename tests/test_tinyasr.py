@@ -113,10 +113,10 @@ def test_model_catalog_has_four_presets_with_descriptions() -> None:
             assert preset.format == "ct2"
             assert preset.filename == ""
     by_id = {preset.id: preset for preset in MODEL_CATALOG}
-    assert by_id["ct2-ckb"].description.startswith("Best for accuracy")
-    assert by_id["ku"].description.startswith("Fastest (~33x realtime)")
-    assert by_id["ckb-short"].description.startswith("Fastest (~33x realtime)")
-    assert by_id["ku-blend-0.85"].description.startswith("Fastest (~33x realtime)")
+    assert by_id["ct2-ckb"].description.startswith("Best accuracy on short read speech")
+    assert by_id["ku"].description.startswith("Fastest. Best TinyASR")
+    assert by_id["ckb-short"].description.startswith("Fastest. Best for very short greetings")
+    assert by_id["ku-blend-0.85"].description.startswith("Fastest. Best all-rounder")
 
 
 def test_preset_installed_and_describe_entry(tmp_path: Path) -> None:
@@ -136,7 +136,7 @@ def test_preset_installed_and_describe_entry(tmp_path: Path) -> None:
     assert describe_model_entry("ckb-short", tiny_dir / "ckb-short.tzf").startswith(
         "Fastest"
     )
-    assert describe_model_entry("ct2-ckb-v3").startswith("Best for accuracy")
+    assert describe_model_entry("ct2-ckb-v3").startswith("Best accuracy on short read speech")
     assert describe_model_entry("custom-model") == ""
 
 
