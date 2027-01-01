@@ -203,6 +203,25 @@ class DownloadCancelled(Exception):
     """Raised inside a download when the user cancels it."""
 
 
+_READ_CHUNK = 1 << 16  # 64 KiB keeps cancellation checks frequent
+_READ_TIMEOUT = 15.0  # seconds the socket may stall before the download aborts
+
+
+def _read_chunk(response, cancelled):
+    """Read the next transfer chunk.
+
+    A stalled server makes the socket timeout fire instead of blocking
+    forever; if the user cancelled meanwhile, report that instead of a
+    generic error so the dialog never sticks on "Cancelling…".
+    """
+    try:
+        return response.read(_READ_CHUNK)
+    except TimeoutError:
+        if cancelled():
+            raise DownloadCancelled() from None
+        raise
+
+
 def download_model(
     dest_root: Path,
     url: str = DEFAULT_MODEL_URL,
@@ -227,14 +246,14 @@ def download_model(
     with tempfile.TemporaryDirectory(prefix="deng-model-") as tmp:
         archive = Path(tmp) / "model.zip"
         throttled(0.0, "Downloading Sorani ASR model")
-        with urllib.request.urlopen(url, timeout=60) as response:
+        with urllib.request.urlopen(url, timeout=_READ_TIMEOUT) as response:
             total = int(response.headers.get("Content-Length") or 0)
             downloaded = 0
             with archive.open("wb") as out:
                 while True:
                     if cancelled():
                         raise DownloadCancelled()
-                    chunk = response.read(1 << 20)
+                    chunk = _read_chunk(response, cancelled)
                     if not chunk:
                         break
                     out.write(chunk)
@@ -303,14 +322,14 @@ def download_tzf_model(
     try:
         report(0.0, "Downloading TinyASR model")
         head = b""
-        with urllib.request.urlopen(url, timeout=60) as response:
+        with urllib.request.urlopen(url, timeout=_READ_TIMEOUT) as response:
             total = int(response.headers.get("Content-Length") or 0)
             downloaded = 0
             with tmp_path.open("wb") as out:
                 while True:
                     if should_cancel is not None and should_cancel():
                         raise DownloadCancelled()
-                    chunk = response.read(1 << 20)
+                    chunk = _read_chunk(response, lambda: should_cancel is not None and should_cancel())
                     if not chunk:
                         break
                     if not head:

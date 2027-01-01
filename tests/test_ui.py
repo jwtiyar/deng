@@ -714,11 +714,11 @@ class ModelsDialogDownloadTests(unittest.TestCase):
             on_refresh=lambda: ([], None),
             on_download=run,
         )
-        # Unconditional teardown: cancel any in-flight download and wait for
-        # its worker thread, so a failed assertion cannot leak a running thread
+        # Unconditional teardown, in reverse-registration order: first stop
+        # any in-flight download and wait for its worker thread, then close
         # (the dialog refuses to close while a download is active).
-        self.addCleanup(self._stop_downloads, dialog)
         self.addCleanup(dialog.close)
+        self.addCleanup(self._stop_downloads, dialog)
         return dialog
 
     def _stop_downloads(self, dialog) -> None:
@@ -853,6 +853,45 @@ class ProvisionCancelTests(unittest.TestCase):
                     dest,
                     progress=lambda frac, msg: None,
                     should_cancel=lambda: True,  # checked before the first chunk
+                )
+            self.assertFalse(dest.exists())
+            self.assertEqual(list(dest.parent.iterdir()), [])
+
+    @mock.patch("deng.provision.urllib.request.urlopen")
+    def test_tzf_stall_with_pending_cancel_reports_cancelled(self, urlopen):
+        class _Stalled:
+            headers = {"Content-Length": "100"}
+
+            def read(self, size=-1):  # noqa: ARG002 - urllib API shape
+                raise TimeoutError("socket read timed out")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        urlopen.return_value = _Stalled()
+        # False at the loop check, True when the stalled read times out.
+        seen = []
+
+        def should_cancel():
+            if seen:
+                return True
+            seen.append(1)
+            return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "models" / "tinyasr-ku" / "ku.tzf"
+            dest.parent.mkdir(parents=True)
+            # A stalled server plus a pending cancel must surface as a
+            # cancellation, not a generic timeout error.
+            with self.assertRaises(DownloadCancelled):
+                download_tzf_model(
+                    "http://example/ku.tzf",
+                    dest,
+                    progress=lambda frac, msg: None,
+                    should_cancel=should_cancel,
                 )
             self.assertFalse(dest.exists())
             self.assertEqual(list(dest.parent.iterdir()), [])
