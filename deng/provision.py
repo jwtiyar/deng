@@ -210,12 +210,34 @@ _READ_TIMEOUT = 15.0  # seconds the socket may stall before the download aborts
 def _read_chunk(response, cancelled):
     """Read the next transfer chunk.
 
+    Prefers read1(), which returns after a single underlying recv, so a
+    trickling server cannot hold the loop hostage for a whole chunk.
     A stalled server makes the socket timeout fire instead of blocking
     forever; if the user cancelled meanwhile, report that instead of a
     generic error so the dialog never sticks on "Cancelling…".
     """
     try:
-        return response.read(_READ_CHUNK)
+        try:
+            chunk = response.read1(_READ_CHUNK)
+        except AttributeError:  # non-http response objects lack read1()
+            chunk = response.read(_READ_CHUNK)
+    except TimeoutError:
+        if cancelled():
+            raise DownloadCancelled() from None
+        raise
+    return chunk
+
+
+def _open_response(url, cancelled):
+    """Open a download connection, honoring a pending cancellation.
+
+    urlopen covers connection establishment and header retrieval; a
+    cancel there must still surface as a cancellation, not a failure.
+    """
+    if cancelled():
+        raise DownloadCancelled()
+    try:
+        return urllib.request.urlopen(url, timeout=_READ_TIMEOUT)
     except TimeoutError:
         if cancelled():
             raise DownloadCancelled() from None
@@ -246,7 +268,7 @@ def download_model(
     with tempfile.TemporaryDirectory(prefix="deng-model-") as tmp:
         archive = Path(tmp) / "model.zip"
         throttled(0.0, "Downloading Sorani ASR model")
-        with urllib.request.urlopen(url, timeout=_READ_TIMEOUT) as response:
+        with _open_response(url, cancelled) as response:
             total = int(response.headers.get("Content-Length") or 0)
             downloaded = 0
             with archive.open("wb") as out:
@@ -315,6 +337,10 @@ def download_tzf_model(
     dest_path = Path(dest_path)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     report = progress or (lambda frac, msg: _report(frac, msg))
+
+    def cancelled() -> bool:
+        return should_cancel is not None and should_cancel()
+
     fd, tmp_name = tempfile.mkstemp(prefix=".deng-tzf-", suffix=".tzf", dir=dest_path.parent)
     os.close(fd)
     tmp_path = Path(tmp_name)
@@ -322,14 +348,14 @@ def download_tzf_model(
     try:
         report(0.0, "Downloading TinyASR model")
         head = b""
-        with urllib.request.urlopen(url, timeout=_READ_TIMEOUT) as response:
+        with _open_response(url, cancelled) as response:
             total = int(response.headers.get("Content-Length") or 0)
             downloaded = 0
             with tmp_path.open("wb") as out:
                 while True:
-                    if should_cancel is not None and should_cancel():
+                    if cancelled():
                         raise DownloadCancelled()
-                    chunk = _read_chunk(response, lambda: should_cancel is not None and should_cancel())
+                    chunk = _read_chunk(response, cancelled)
                     if not chunk:
                         break
                     if not head:
@@ -339,7 +365,7 @@ def download_tzf_model(
                     if total:
                         report(0.9 * downloaded / total, "Downloading TinyASR model")
         if head == b"\x1f\x8b":
-            if should_cancel is not None and should_cancel():
+            if cancelled():
                 raise DownloadCancelled()
             report(0.92, "Unpacking TinyASR model")
             fd2, out_name = tempfile.mkstemp(
@@ -358,7 +384,7 @@ def download_tzf_model(
         report(0.97, "Validating TinyASR model")
         validate_tzf_file(candidate)
         # Last cooperative checkpoint: after this the model is committed.
-        if should_cancel is not None and should_cancel():
+        if cancelled():
             raise DownloadCancelled()
         report(0.99, "Installing TinyASR model")
         os.replace(candidate, dest_path)

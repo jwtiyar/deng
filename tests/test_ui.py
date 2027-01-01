@@ -849,7 +849,7 @@ class ProvisionCancelTests(unittest.TestCase):
     def test_tzf_cancel_before_install_commits_nothing(self, urlopen, validate):
         chunks = [b"TZ" + b"a" * 4096, b"b" * 4096]
         urlopen.return_value = self._fake_response(chunks)
-        checks = iter([False, False, False, True])  # loop x2, unpack skip, install
+        checks = iter([False, False, False, False, True])  # connect, loop x3, install
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "models" / "tinyasr-ku" / "ku.tzf"
             dest.parent.mkdir(parents=True)
@@ -918,6 +918,82 @@ class ProvisionCancelTests(unittest.TestCase):
                     should_cancel=should_cancel,
                 )
             self.assertFalse(dest.exists())
+            self.assertEqual(list(dest.parent.iterdir()), [])
+
+    @mock.patch("deng.provision.urllib.request.urlopen")
+    def test_tzf_cancel_before_connect_never_opens_connection(self, urlopen):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "models" / "tinyasr-ku" / "ku.tzf"
+            dest.parent.mkdir(parents=True)
+            with self.assertRaises(DownloadCancelled):
+                download_tzf_model(
+                    "http://example/ku.tzf",
+                    dest,
+                    progress=lambda frac, msg: None,
+                    should_cancel=lambda: True,
+                )
+            urlopen.assert_not_called()
+            self.assertEqual(list(dest.parent.iterdir()), [])
+
+    @mock.patch("deng.provision.urllib.request.urlopen")
+    def test_tzf_cancel_during_connect_timeout_reports_cancelled(self, urlopen):
+        urlopen.side_effect = TimeoutError("connect timed out")
+        # False at the pre-connect check, True once the connect times out.
+        seen = []
+
+        def should_cancel():
+            if seen:
+                return True
+            seen.append(1)
+            return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "models" / "tinyasr-ku" / "ku.tzf"
+            dest.parent.mkdir(parents=True)
+            with self.assertRaises(DownloadCancelled):
+                download_tzf_model(
+                    "http://example/ku.tzf",
+                    dest,
+                    progress=lambda frac, msg: None,
+                    should_cancel=should_cancel,
+                )
+            self.assertEqual(list(dest.parent.iterdir()), [])
+
+    @mock.patch("deng.provision.urllib.request.urlopen")
+    def test_tzf_trickle_transfer_honors_cancel_between_pieces(self, urlopen):
+        class _Trickle:
+            headers = {"Content-Length": "100"}
+
+            def read1(self, size):  # noqa: ARG002 - http.client API shape
+                return b"TZ"  # one tiny piece per call, never a full chunk
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        urlopen.return_value = _Trickle()
+        # Cancel after the first trickled piece: read1 must return control
+        # between pieces so the loop notices.
+        pieces = iter([False, True])
+
+        def should_cancel():
+            try:
+                return next(pieces)
+            except StopIteration:
+                return True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "models" / "tinyasr-ku" / "ku.tzf"
+            dest.parent.mkdir(parents=True)
+            with self.assertRaises(DownloadCancelled):
+                download_tzf_model(
+                    "http://example/ku.tzf",
+                    dest,
+                    progress=lambda frac, msg: None,
+                    should_cancel=should_cancel,
+                )
             self.assertEqual(list(dest.parent.iterdir()), [])
 
 
