@@ -68,12 +68,20 @@ jobs:
 
       - name: Build and bundle tinyasr-cli + silero_vad.onnx
         shell: bash
+        env:
+          TINYASR_COMMIT: "82df8aaa266baacd80f54f80459028dd24e55b31"
+          SILERO_HF_REV: "688bb321efd4609a4ff1378647faba0a6ce4e48e"
+          SILERO_GZ_SHA256: "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13"
+          SILERO_ONNX_SHA256: "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"
         run: |
           BIN_DIR="dist-pkg/Deng/_internal/bin"
           mkdir -p "$BIN_DIR"
           TINYASR_SRC="$RUNNER_TEMP/tinyasr-src"
           rm -rf "$TINYASR_SRC"
-          git clone --depth 1 https://github.com/dkaraush/tinyasr.git "$TINYASR_SRC"
+          git init "$TINYASR_SRC"
+          git -C "$TINYASR_SRC" remote add origin https://github.com/dkaraush/tinyasr.git
+          git -C "$TINYASR_SRC" fetch --depth 1 origin "$TINYASR_COMMIT"
+          git -C "$TINYASR_SRC" checkout --detach FETCH_HEAD
           mkdir -p "$TINYASR_SRC/src/bin"
           cp scripts/tinyasr-cli.rs "$TINYASR_SRC/src/bin/tinyasr-cli.rs"
           cargo build --release --manifest-path "$TINYASR_SRC/Cargo.toml" --bin tinyasr-cli
@@ -84,11 +92,20 @@ jobs:
             chmod 755 "$BIN_DIR/tinyasr-cli"
           fi
           curl -fL --retry 3 -o "$RUNNER_TEMP/silero_vad.onnx.gz" \
-            https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/silero_vad.onnx.gz
-          python - "$RUNNER_TEMP/silero_vad.onnx.gz" "$BIN_DIR/silero_vad.onnx" <<'PY'
-          import gzip, shutil, sys
-          with gzip.open(sys.argv[1], "rb") as src, open(sys.argv[2], "wb") as dst:
-              shutil.copyfileobj(src, dst)
+            "https://huggingface.co/TelegramMessenger/TinyASR/resolve/${SILERO_HF_REV}/models/silero_vad.onnx.gz"
+          python - "$RUNNER_TEMP/silero_vad.onnx.gz" "$BIN_DIR/silero_vad.onnx" "$SILERO_GZ_SHA256" "$SILERO_ONNX_SHA256" <<'PY'
+          import gzip, hashlib, sys
+          from pathlib import Path
+          gz_path, out_path, exp_gz, exp_onnx = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+          gz_bytes = gz_path.read_bytes()
+          got_gz = hashlib.sha256(gz_bytes).hexdigest()
+          if got_gz != exp_gz:
+              sys.exit(f"silero_vad.onnx.gz sha256 mismatch: got {got_gz}, expected {exp_gz}")
+          raw = gzip.decompress(gz_bytes)
+          got_onnx = hashlib.sha256(raw).hexdigest()
+          if got_onnx != exp_onnx:
+              sys.exit(f"silero_vad.onnx sha256 mismatch: got {got_onnx}, expected {exp_onnx}")
+          out_path.write_bytes(raw)
           PY
           cp LICENSE THIRD_PARTY_NOTICES.md "dist-pkg/Deng/"
 
