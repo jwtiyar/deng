@@ -315,11 +315,13 @@ class DengController(QObject):
         """Managed models dir and workspace ASR root used for catalog checks."""
         return user_models_dir(), self._asr_root
 
-    def download_preset(self, preset: ModelPreset, progress=None) -> ModelEntry:
+    def download_preset(self, preset: ModelPreset, progress=None, should_cancel=None) -> ModelEntry:
         """Download and install a catalog preset. Safe to call on a worker thread."""
         models_dir = user_models_dir()
         if preset.format == "ct2":
-            checkpoint = download_model(models_dir, url=preset.url, progress=progress)
+            checkpoint = download_model(
+                models_dir, url=preset.url, progress=progress, should_cancel=should_cancel
+            )
             return ModelEntry(
                 name=checkpoint.name,
                 format="ct2",
@@ -328,7 +330,7 @@ class DengController(QObject):
                 managed=False,
             )
         dest = preset_dest_path(preset, models_dir)
-        download_tzf_model(preset.url, dest, progress=progress)
+        download_tzf_model(preset.url, dest, progress=progress, should_cancel=should_cancel)
         return ModelEntry(
             name=dest.stem,
             format="tinyasr",

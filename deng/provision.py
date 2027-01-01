@@ -199,10 +199,15 @@ def _report(progress: float, message: str) -> None:
     print(f"[deng] {message} ({progress:.0%})", flush=True)
 
 
+class DownloadCancelled(Exception):
+    """Raised inside a download when the user cancels it."""
+
+
 def download_model(
     dest_root: Path,
     url: str = DEFAULT_MODEL_URL,
     progress=None,
+    should_cancel=None,
 ) -> Checkpoint:
     """Download and extract the ct2-ckb checkpoint into dest_root."""
     dest_root.mkdir(parents=True, exist_ok=True)
@@ -216,6 +221,9 @@ def download_model(
         last_percent[0] = percent
         report(frac, msg)
 
+    def cancelled() -> bool:
+        return should_cancel is not None and should_cancel()
+
     with tempfile.TemporaryDirectory(prefix="deng-model-") as tmp:
         archive = Path(tmp) / "model.zip"
         throttled(0.0, "Downloading Sorani ASR model")
@@ -224,6 +232,8 @@ def download_model(
             downloaded = 0
             with archive.open("wb") as out:
                 while True:
+                    if cancelled():
+                        raise DownloadCancelled()
                     chunk = response.read(1 << 20)
                     if not chunk:
                         break
@@ -274,6 +284,7 @@ def download_tzf_model(
     url: str,
     dest_path: Path,
     progress=None,
+    should_cancel=None,
 ) -> Path:
     """Download a TinyASR .tzf(.gz) model and install it atomically at dest_path."""
     dest_path = Path(dest_path)
@@ -291,6 +302,8 @@ def download_tzf_model(
             downloaded = 0
             with tmp_path.open("wb") as out:
                 while True:
+                    if should_cancel is not None and should_cancel():
+                        raise DownloadCancelled()
                     chunk = response.read(1 << 20)
                     if not chunk:
                         break

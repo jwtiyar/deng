@@ -684,5 +684,105 @@ class ModelsDialogLayoutTests(unittest.TestCase):
         self.assertIn("QScrollBar:horizontal", sheet)
 
 
+class ModelsDialogDownloadTests(unittest.TestCase):
+    """Progress and cancel behaviour for preset downloads."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = _get_app()
+        cls.fonts = load_fonts()
+        cls.app.setStyleSheet(build_stylesheet(cls.fonts))
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / "models"
+        self.root.mkdir()
+
+    def _dialog(self, run) -> ModelsDialog:
+        dialog = ModelsDialog(
+            entries=[],
+            active_path=None,
+            fonts=self.fonts,
+            models_dir=self.root,
+            on_import_ct2_dir=lambda p: None,
+            on_import_ct2_zip=lambda p: None,
+            on_import_gguf=lambda p: None,
+            on_use=lambda e: None,
+            on_delete=lambda e: None,
+            on_refresh=lambda: ([], None),
+            on_download=run,
+        )
+        self.addCleanup(dialog.close)
+        return dialog
+
+    def _download_button(self, dialog, text):
+        return next(b for b in dialog._download_buttons.values() if b.text() == text)
+
+    def test_cancel_button_cancels_active_download(self):
+        import threading
+
+        from deng.provision import DownloadCancelled
+
+        started = threading.Event()
+
+        def fake_run(preset, progress, should_cancel=None):
+            started.set()
+            progress(0.4, "Downloading test model")
+            while not should_cancel():
+                time.sleep(0.01)
+            raise DownloadCancelled()
+
+        dialog = self._dialog(fake_run)
+        dialog.show()
+        self._download_button(dialog, "Download").click()
+        self.app.processEvents()
+        self.assertTrue(started.wait(2))
+        self.assertTrue(
+            _pump_until(self.app, lambda: dialog.progress_bar.isVisible()),
+            "progress bar must be visible during a download",
+        )
+        self.assertEqual(self._download_button(dialog, "Cancel").isEnabled(), True)
+        self._download_button(dialog, "Cancel").click()
+        self.app.processEvents()
+        self.assertTrue(
+            _pump_until(self.app, lambda: not dialog._downloads),
+            "download bookkeeping must clear after cancel",
+        )
+        self.assertIn("cancel", dialog.status_label.text().lower())
+        self.assertFalse(dialog.progress_bar.isVisible())
+        self.assertEqual(self._download_button(dialog, "Download").isEnabled(), True)
+
+    def test_progress_bar_tracks_download(self):
+        import threading
+
+        started = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def fake_run(preset, progress, should_cancel=None):
+            started.set()
+            progress(0.55, "Downloading test model")
+            release.wait(5)
+
+        dialog = self._dialog(fake_run)
+        dialog.show()
+        self._download_button(dialog, "Download").click()
+        self.app.processEvents()
+        self.assertTrue(started.wait(2))
+        self.assertTrue(
+            _pump_until(self.app, lambda: dialog.progress_bar.isVisible() and dialog.progress_bar.value() == 55),
+            "progress bar must reflect the reported fraction",
+        )
+        self.assertIn("55%", dialog.status_label.text())
+        release.set()
+        self.assertTrue(
+            _pump_until(self.app, lambda: not dialog._downloads),
+            "download must finish after the runner returns",
+        )
+        self.assertFalse(dialog.progress_bar.isVisible())
+        self.assertIn("complete", dialog.status_label.text().lower())
+
+
 if __name__ == "__main__":
     unittest.main()

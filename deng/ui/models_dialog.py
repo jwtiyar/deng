@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, Qt, QThread, QTimer, Signal, Slot
@@ -16,6 +17,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -25,6 +27,7 @@ from PySide6.QtWidgets import (
 from ..model_store import ModelEntry, format_size
 from ..provision import (
     MODEL_CATALOG,
+    DownloadCancelled,
     ModelPreset,
     describe_model_entry,
     preset_installed,
@@ -32,6 +35,7 @@ from ..provision import (
 from .theme import FontFamilies
 
 _ROLE_ENTRY = Qt.ItemDataRole.UserRole
+_CANCELLED_MARK = "__cancelled__"
 
 
 class _DownloadWorker(QObject):
@@ -41,15 +45,22 @@ class _DownloadWorker(QObject):
     finished_ok = Signal()
     failed = Signal(str)
 
-    def __init__(self, preset: ModelPreset, run) -> None:
+    def __init__(self, preset: ModelPreset, run, cancel_event: threading.Event) -> None:
         super().__init__()
         self._preset = preset
         self._run = run
+        self._cancel_event = cancel_event
 
     @Slot()
     def run(self) -> None:
         try:
-            self._run(self._preset, lambda frac, msg: self.progress.emit(frac, msg))
+            self._run(
+                self._preset,
+                lambda frac, msg: self.progress.emit(frac, msg),
+                self._cancel_event.is_set,
+            )
+        except DownloadCancelled:
+            self.failed.emit(_CANCELLED_MARK)
         except Exception as exc:  # noqa: BLE001 - surfaced verbatim to the UI
             self.failed.emit(f"{type(exc).__name__}: {exc}")
         else:
@@ -93,6 +104,8 @@ class ModelsDialog(QDialog):
         self._on_refresh = on_refresh
         self._on_download = on_download
         self._downloads: dict[str, QThread] = {}
+        self._cancel_events: dict[str, threading.Event] = {}
+        self._workers: dict[str, _DownloadWorker] = {}
         self._download_buttons: dict[str, QPushButton] = {}
         self._list_height_boost = 0
         self._keep_selection_visible = True
@@ -155,7 +168,7 @@ class ModelsDialog(QDialog):
             download_btn = QPushButton("Download")
             download_btn.setObjectName("retryButton")
             download_btn.clicked.connect(
-                lambda checked=False, p=preset: self._start_download(p)
+                lambda checked=False, p=preset: self._download_clicked(p)
             )
             self._download_buttons[preset.id] = download_btn
             name_row.addWidget(download_btn)
@@ -170,6 +183,13 @@ class ModelsDialog(QDialog):
 
         scroll.setWidget(content)
         layout.addWidget(scroll, 1)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setObjectName("loadingProgress")
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.hide()
+        layout.addWidget(self.progress_bar)
 
         self.status_label = QLabel("")
         self.status_label.setObjectName("dialogBody")
@@ -380,37 +400,62 @@ class ModelsDialog(QDialog):
         busy = bool(self._downloads)
         for preset_id, button in self._download_buttons.items():
             preset = next(p for p in MODEL_CATALOG if p.id == preset_id)
-            if preset_installed(preset, self._models_dir, self._asr_root):
+            if preset_id in self._downloads:
+                button.setText("Cancel")
+                button.setEnabled(True)
+            elif preset_installed(preset, self._models_dir, self._asr_root):
                 button.setText("Installed")
                 button.setEnabled(False)
             else:
                 button.setText("Download")
                 button.setEnabled(not busy and self._on_download is not None)
 
+    def _download_clicked(self, preset: ModelPreset) -> None:
+        if preset.id in self._downloads:
+            event = self._cancel_events.get(preset.id)
+            if event is not None:
+                event.set()
+                self._set_status("Cancelling download…")
+            return
+        self._start_download(preset)
+
     def _start_download(self, preset: ModelPreset) -> None:
         if self._on_download is None or preset.id in self._downloads:
             return
         self._set_status(f"Downloading {preset.name}…")
+        cancel_event = threading.Event()
         thread = QThread(self)
-        worker = _DownloadWorker(preset, self._on_download)
+        worker = _DownloadWorker(preset, self._on_download, cancel_event)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
-        worker.progress.connect(
-            lambda frac, msg: self._set_status(f"{msg} ({frac:.0%})")
-        )
+        worker.progress.connect(self._on_download_progress)
         worker.finished_ok.connect(lambda pid=preset.id: self._download_done(pid, None))
         worker.failed.connect(lambda err, pid=preset.id: self._download_done(pid, err))
         thread.finished.connect(worker.deleteLater)
+        # Hold a strong reference: PySide6 signal connections are weak, so the
+        # worker would be collected before its slot ever runs otherwise.
         self._downloads[preset.id] = thread
+        self._cancel_events[preset.id] = cancel_event
+        self._workers[preset.id] = worker
         self._refresh_download_buttons()
         thread.start()
 
+    def _on_download_progress(self, frac: float, msg: str) -> None:
+        self.progress_bar.show()
+        self.progress_bar.setValue(int(frac * 100))
+        self._set_status(f"{msg} ({frac:.0%})")
+
     def _download_done(self, preset_id: str, error: str | None) -> None:
         thread = self._downloads.pop(preset_id, None)
+        self._cancel_events.pop(preset_id, None)
+        self._workers.pop(preset_id, None)
         if thread is not None:
             thread.quit()
             thread.wait(5000)
-        if error:
+        self.progress_bar.hide()
+        if error == _CANCELLED_MARK:
+            self._set_status("Download cancelled.")
+        elif error:
             self._set_status(f"Download failed: {error}")
         else:
             self._set_status("Download complete. Pick a model and press Use Selected.")
@@ -426,7 +471,7 @@ class ModelsDialog(QDialog):
     def _allow_close(self) -> bool:
         if not self._downloads:
             return True
-        self._set_status("A download is still in progress. Wait for it to finish.")
+        self._set_status("A download is still in progress. Press Cancel or wait for it to finish.")
         return False
 
     def accept(self) -> None:  # noqa: D102 - guard against active downloads
