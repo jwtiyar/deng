@@ -968,9 +968,8 @@ class DengWindow(QMainWindow):
         if prior is not None and prior.has_active_downloads():
             # A cancelled download is still winding down in the background;
             # its worker owns this dialog, so reuse it instead of creating a
-            # second one.
-            prior.show()
-            prior.raise_()
+            # second one. exec() keeps the dialog modal like a fresh open.
+            prior.exec()
             return
         entries, active_path = self.controller.list_available_models()
         models_dir, asr_root = self.controller.models_paths()

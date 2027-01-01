@@ -346,8 +346,11 @@ def delete_managed_model(
     active_path: Path | None = None,
 ) -> None:
     """Delete an app-managed model inside models_dir. Never touches external or active models."""
-    raw_root = Path(models_dir).expanduser()
-    raw_target = entry.path.expanduser()
+    # Lexical absolute normalization (no symlink resolution): a relative
+    # store root and an absolute entry path must still compare correctly,
+    # or the symlink-component walk below would be skipped.
+    raw_root = Path(os.path.abspath(os.path.expanduser(str(models_dir))))
+    raw_target = Path(os.path.abspath(os.path.expanduser(str(entry.path))))
     if raw_target.is_symlink():
         # A swapped entry must not redirect deletion at its target.
         raise ModelStoreError("Refusing to delete a symlinked model entry.")

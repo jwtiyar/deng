@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import struct
 import tempfile
 import unittest
@@ -188,18 +189,19 @@ class ModelStoreTests(unittest.TestCase):
             models_dir = Path(tmp) / "managed"
             models_dir.mkdir()
             active_dir = models_dir / "ct2-ckb"
-            _write_ct2(active_dir)
-            # The entry is a file inside the active model's directory.
-            file_entry = ModelEntry(
-                name="model.bin",
+            # A nested checkpoint directory inside the active model's folder.
+            inner_dir = active_dir / "inner-ct2"
+            _write_ct2(inner_dir)
+            inner_entry = ModelEntry(
+                name="inner-ct2",
                 format="ct2",
-                path=active_dir / "model.bin",
-                size_bytes=8,
+                path=inner_dir,
+                size_bytes=64,
                 managed=True,
             )
             with self.assertRaises(ModelStoreError):
-                delete_managed_model(file_entry, models_dir, active_path=active_dir)
-            self.assertTrue((active_dir / "model.bin").exists())
+                delete_managed_model(inner_entry, models_dir, active_path=active_dir)
+            self.assertTrue((inner_dir / "model.bin").exists())
 
     def test_delete_symlinked_entry_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -264,6 +266,35 @@ class ModelStoreTests(unittest.TestCase):
             )
             with self.assertRaises(ModelStoreError):
                 delete_managed_model(entry, models_dir)
+            self.assertTrue(victim.exists())
+
+    def test_mixed_relative_root_absolute_entry_symlink_walk_still_applies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            models_dir = Path(tmp) / "managed"
+            models_dir.mkdir()
+            victim = models_dir / "real-model.tzf"
+            _write_tzf(victim)
+            sub = models_dir / "tinyasr-ku"
+            sub.mkdir()
+            sub.rmdir()
+            sub.symlink_to(models_dir, target_is_directory=True)
+            entry = ModelEntry(
+                name="ku",
+                format="tinyasr",
+                path=sub / "real-model.tzf",
+                size_bytes=68,
+                managed=False,
+            )
+            # A relative store root (resolved against cwd) and an absolute
+            # entry path must not skip the intermediate-symlink walk.
+            cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with self.assertRaises(ModelStoreError) as ctx:
+                    delete_managed_model(entry, Path("managed"))
+            finally:
+                os.chdir(cwd)
+            self.assertIn("symlinked folder", str(ctx.exception))
             self.assertTrue(victim.exists())
 
     def test_gguf_adapter_invokes_cli_and_cleans_wav(self) -> None:

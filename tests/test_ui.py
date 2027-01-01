@@ -846,6 +846,28 @@ class ModelsDialogDownloadTests(unittest.TestCase):
         dialog.shutdown_downloads()
         self.assertFalse(thread.isRunning())
 
+    def test_shutdown_terminates_worker_that_ignores_cancel(self):
+        import threading
+
+        started = threading.Event()
+
+        def stubborn_run(preset, progress, should_cancel=None):
+            started.set()
+            # Ignores cancellation, e.g. blocked in a long extraction.
+            time.sleep(30)
+
+        dialog = self._dialog(stubborn_run)
+        dialog.show()
+        self._download_button(dialog, "Download").click()
+        self.app.processEvents()
+        self.assertTrue(started.wait(2))
+        thread = next(iter(dialog._downloads.values()))
+        self.assertTrue(thread.isRunning())
+        # The wait must not hang forever at process exit: a worker that
+        # ignores cancellation is terminated as a last resort.
+        dialog.shutdown_downloads(wait_ms=300)
+        self.assertFalse(thread.isRunning())
+
     def test_progress_bar_tracks_download(self):
         import threading
 

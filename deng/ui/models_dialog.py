@@ -509,7 +509,7 @@ class ModelsDialog(QDialog):
         """True while a download worker is still running."""
         return bool(self._downloads)
 
-    def shutdown_downloads(self) -> None:
+    def shutdown_downloads(self, wait_ms: int = 20000) -> None:
         """Stop all download workers before the dialog can be destroyed.
 
         Runs on application exit: a running QThread must never outlive its
@@ -526,9 +526,13 @@ class ModelsDialog(QDialog):
             if thread is None:
                 continue
             thread.quit()
-            # A stalled read fails within the 15s socket timeout; 20s
-            # guarantees the thread is finished in every case.
-            thread.wait(20000)
+            # A stalled read fails within the 15s socket timeout, but
+            # connection setup, extraction, or validation can run longer.
+            if not thread.wait(wait_ms):
+                # Last resort at process exit: the alternative is Qt
+                # aborting on destruction of a running QThread.
+                thread.terminate()
+                thread.wait(5000)
 
     def _allow_close(self) -> bool:
         if not self._downloads:
