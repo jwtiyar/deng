@@ -994,7 +994,67 @@ class ProvisionCancelTests(unittest.TestCase):
                     progress=lambda frac, msg: None,
                     should_cancel=should_cancel,
                 )
+    @mock.patch("deng.provision.urllib.request.urlopen")
+    def test_tzf_cancel_during_wrapped_connect_timeout_reports_cancelled(self, urlopen):
+        import urllib.error
+
+        urlopen.side_effect = urllib.error.URLError(TimeoutError("connect timed out"))
+        # False at the pre-connect check, True once the connect times out.
+        seen = []
+
+        def should_cancel():
+            if seen:
+                return True
+            seen.append(1)
+            return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "models" / "tinyasr-ku" / "ku.tzf"
+            dest.parent.mkdir(parents=True)
+            with self.assertRaises(DownloadCancelled):
+                download_tzf_model(
+                    "http://example/ku.tzf",
+                    dest,
+                    progress=lambda frac, msg: None,
+                    should_cancel=should_cancel,
+                )
             self.assertEqual(list(dest.parent.iterdir()), [])
+
+    @mock.patch("deng.provision.validate_tzf_file")
+    @mock.patch("deng.provision.urllib.request.urlopen")
+    def test_tzf_split_gzip_signature_still_unpacked(self, urlopen, validate):
+        import gzip as gzip_mod
+
+        payload = gzip_mod.compress(b"TZF1" + b"\x00" * 32)
+        # read1() can return single bytes: feed the gzip payload one byte
+        # per call so the signature is split across many reads.
+        pieces = [bytes([b]) for b in payload]
+
+        class _Piecewise:
+            headers = {"Content-Length": str(len(payload))}
+
+            def read1(self, size):  # noqa: ARG002 - http.client API shape
+                return pieces.pop(0) if pieces else b""
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        urlopen.return_value = _Piecewise()
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "models" / "tinyasr-ku" / "ku.tzf"
+            dest.parent.mkdir(parents=True)
+            result = download_tzf_model(
+                "http://example/ku.tzf",
+                dest,
+                progress=lambda frac, msg: None,
+            )
+            self.assertEqual(result, dest)
+            self.assertTrue(dest.exists())
+            self.assertEqual(dest.read_bytes(), b"TZF1" + b"\x00" * 32)
+            validate.assert_called_once()
 
 
 if __name__ == "__main__":

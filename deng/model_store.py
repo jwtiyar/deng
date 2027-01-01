@@ -352,7 +352,13 @@ def delete_managed_model(
         raise ModelStoreError("Only models in Deng's model folder can be deleted.")
     if active_path is not None:
         resolved_active = Path(active_path).expanduser().resolve()
-        if resolved_active == resolved_target or resolved_target in resolved_active.parents:
+        # Refuse both directions: deleting a folder that contains the active
+        # model, and deleting something inside the active model's directory.
+        if (
+            resolved_active == resolved_target
+            or resolved_target in resolved_active.parents
+            or resolved_active in resolved_target.parents
+        ):
             raise ModelStoreError("Switch to another model before deleting the active model.")
     if resolved_target.is_dir():
         shutil.rmtree(resolved_target)

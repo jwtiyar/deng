@@ -183,6 +183,24 @@ class ModelStoreTests(unittest.TestCase):
                 delete_managed_model(outer_entry, models_dir, active_path=active_inside)
             self.assertTrue(active_inside.exists())
 
+    def test_delete_descendant_of_active_directory_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            models_dir = Path(tmp) / "managed"
+            models_dir.mkdir()
+            active_dir = models_dir / "ct2-ckb"
+            _write_ct2(active_dir)
+            # The entry is a file inside the active model's directory.
+            file_entry = ModelEntry(
+                name="model.bin",
+                format="ct2",
+                path=active_dir / "model.bin",
+                size_bytes=8,
+                managed=True,
+            )
+            with self.assertRaises(ModelStoreError):
+                delete_managed_model(file_entry, models_dir, active_path=active_dir)
+            self.assertTrue((active_dir / "model.bin").exists())
+
     def test_gguf_adapter_invokes_cli_and_cleans_wav(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

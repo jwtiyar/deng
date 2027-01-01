@@ -7,6 +7,7 @@ import os
 import shutil
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 import zipfile
 from dataclasses import dataclass
@@ -238,6 +239,12 @@ def _open_response(url, cancelled):
         raise DownloadCancelled()
     try:
         return urllib.request.urlopen(url, timeout=_READ_TIMEOUT)
+    except urllib.error.URLError as exc:
+        # urlopen wraps socket timeouts in URLError; a pending cancel must
+        # still surface as a cancellation, not a download failure.
+        if isinstance(exc.reason, TimeoutError) and cancelled():
+            raise DownloadCancelled() from None
+        raise
     except TimeoutError:
         if cancelled():
             raise DownloadCancelled() from None
@@ -358,8 +365,10 @@ def download_tzf_model(
                     chunk = _read_chunk(response, cancelled)
                     if not chunk:
                         break
-                    if not head:
-                        head = chunk[:2]
+                    if len(head) < 2:
+                        # Incremental reads can split the gzip signature
+                        # across chunks; accumulate it.
+                        head = (head + chunk)[:2]
                     out.write(chunk)
                     downloaded += len(chunk)
                     if total:
