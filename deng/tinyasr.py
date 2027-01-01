@@ -98,11 +98,11 @@ def detect_tzf_lang(model_path: Path) -> str:
 
 
 def find_silero_vad(model_path: Path) -> Path | None:
-    """Locate silero_vad.onnx next to the model or inside bundled resources."""
+    """Locate silero_vad.onnx, preferring the verified bundled copy."""
     for candidate in (
+        resource_dir() / "bin" / "silero_vad.onnx",
         model_path.parent / "silero_vad.onnx",
         model_path.parent.parent / "silero_vad.onnx",
-        resource_dir() / "bin" / "silero_vad.onnx",
     ):
         if candidate.is_file():
             return candidate
