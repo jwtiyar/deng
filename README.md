@@ -128,3 +128,14 @@ tests/              core, audio, model, diff, provision, export, and Qt UI tests
 ## License
 
 Code in this repository is licensed under [MIT](LICENSE), copyright 2026 Jutyar Ali Nariman. Bundled fonts keep their SIL Open Font License notices.
+
+## Third-Party Licenses & Credits
+
+Full license texts and modification notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (also shipped inside release bundles).
+
+- **[dkaraush/tinyasr](https://github.com/dkaraush/tinyasr)** (`tinyasr-cli` runtime) — Apache License 2.0
+- **[TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR)** (`ku.tzf`, plus modified derivatives `ckb-short.tzf` and `ku-blend-0.85.tzf`) — Apache License 2.0. Upstream models were trained primarily on [YODAS v3](https://huggingface.co/datasets/espnet/yodas3) (CC BY 3.0).
+- **[Silero VAD](https://github.com/snakers4/silero-vad)** (`silero_vad.onnx`) — MIT License
+- **Whisper Small CKB** (`ct2-ckb`) — fine-tuned CTranslate2 conversion of OpenAI Whisper Small (MIT License)
+
+Inclusion of these components does not imply endorsement by any upstream author or organization.
