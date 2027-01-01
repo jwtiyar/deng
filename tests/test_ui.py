@@ -12,8 +12,10 @@ import numpy as np
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6 import QtCore
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QScrollArea
 
 from deng.core import DengCore
@@ -364,6 +366,9 @@ class ModelsDialogLayoutTests(unittest.TestCase):
         )
         self.assertGreaterEqual(dialog.model_list.height(), total)
         self.assertEqual(dialog.model_list.horizontalScrollBarPolicy(), Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.assertEqual(dialog.model_list.verticalScrollBar().maximum(), 0)
+        last = dialog.model_list.visualItemRect(dialog.model_list.item(dialog.model_list.count() - 1))
+        self.assertLessEqual(last.bottom(), dialog.model_list.height())
 
     def test_dialog_never_exceeds_screen(self):
         dialog = self._dialog()
@@ -374,6 +379,51 @@ class ModelsDialogLayoutTests(unittest.TestCase):
         self.assertLessEqual(dialog.maximumHeight(), avail.height() - 24)
         self.assertLessEqual(dialog.height(), avail.height())
         self.assertLessEqual(dialog.maximumWidth(), 680)
+
+    def test_dialog_fits_tiny_work_area(self):
+        dialog = self._dialog()
+        tiny = SimpleNamespace(availableGeometry=lambda: QtCore.QRect(0, 0, 600, 400))
+        with mock.patch.object(dialog, "screen", return_value=tiny):
+            dialog.show()
+            self.app.processEvents()
+        self.assertLessEqual(dialog.maximumWidth(), 576)
+        self.assertLessEqual(dialog.maximumHeight(), 376)
+        self.assertLessEqual(dialog.minimumWidth(), dialog.maximumWidth())
+        self.assertLessEqual(dialog.minimumHeight(), dialog.maximumHeight())
+        self.assertLessEqual(dialog.height(), 376)
+        self.assertLessEqual(dialog.width(), 576)
+
+    def test_keyboard_selection_scrolls_into_view(self):
+        for i in range(17):
+            path = self.root / f"extra-{i}.tzf"
+            path.write_bytes(b"x")
+            self.entries.append(
+                ModelEntry(
+                    name=f"extra-{i}",
+                    format="tinyasr",
+                    path=path,
+                    size_bytes=39_000_000,
+                    managed=False,
+                )
+            )
+        dialog = self._dialog()
+        dialog.resize(QtCore.QSize(620, 440))
+        dialog.show()
+        self.app.processEvents()
+        scroll = dialog.findChild(QScrollArea)
+        bar = scroll.verticalScrollBar()
+        self.assertGreater(bar.maximum(), 0)
+        dialog.model_list.setFocus()
+        self.app.processEvents()
+        QTest.keyClick(dialog.model_list, Qt.Key.Key_End)
+        self.app.processEvents()
+        item = dialog.model_list.currentItem()
+        self.assertIsNotNone(item)
+        rect = dialog.model_list.visualItemRect(item)
+        top = dialog.model_list.viewport().mapTo(scroll.widget(), rect.topLeft()).y()
+        bottom = top + rect.height()
+        self.assertGreater(bar.value(), 0)
+        self.assertLessEqual(bottom, bar.value() + scroll.viewport().height() + 1)
 
     def test_theme_styles_inputs_and_list_items(self):
         sheet = build_stylesheet(self.fonts)

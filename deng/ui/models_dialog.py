@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -115,6 +115,7 @@ class ModelsDialog(QDialog):
         scroll.setObjectName("dialogScroll")
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll = scroll
         content = QWidget()
         content_layout = QVBoxLayout(content)
         content_layout.setContentsMargins(0, 0, 0, 0)
@@ -126,6 +127,7 @@ class ModelsDialog(QDialog):
         self.model_list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.model_list.setSpacing(2)
         self.model_list.currentItemChanged.connect(self._sync_buttons)
+        self.model_list.currentItemChanged.connect(self._scroll_selection_into_view)
         self.model_list.itemDoubleClicked.connect(lambda _item: self._use_selected())
         content_layout.addWidget(self.model_list)
 
@@ -240,23 +242,46 @@ class ModelsDialog(QDialog):
         for row in range(rows):
             total += self.model_list.sizeHintForIndex(model.index(row, 0)).height()
         total += self.model_list.spacing() * (rows - 1)
-        total += 2 * self.model_list.frameWidth() + 2
+        total += 2 * self.model_list.frameWidth()
+        # Qt's laid-out content runs a little taller than the per-item size hints
+        # (spacing and margin rounding scale with row count), so pad per row and
+        # absorb any range the list's own scroll bar already reports.
+        total += 2 * rows + 4
+        total += self.model_list.verticalScrollBar().maximum()
         self.model_list.setFixedHeight(total)
+
+    def _scroll_selection_into_view(self, current: QListWidgetItem | None) -> None:
+        """Keep the selected row inside the outer scroll area on keyboard navigation."""
+        if current is None or getattr(self, "_scroll", None) is None:
+            return
+        rect = self.model_list.visualItemRect(current)
+        top = self.model_list.viewport().mapTo(self._scroll.widget(), rect.topLeft()).y()
+        bottom = top + rect.height()
+        bar = self._scroll.verticalScrollBar()
+        view_height = self._scroll.viewport().height()
+        if top < bar.value():
+            bar.setValue(max(0, top))
+        elif bottom > bar.value() + view_height:
+            bar.setValue(bottom - view_height)
 
     def showEvent(self, event) -> None:  # noqa: D102 - clamp to the screen so nothing is cut off
         super().showEvent(event)
         self._sync_list_height()
+        # Re-run after the layout pass settles: the first pass reveals any
+        # engine-level content slack the height formula must absorb.
+        QTimer.singleShot(0, self._sync_list_height)
         screen = self.screen() or QApplication.primaryScreen()
         if screen is None:
             return
         avail = screen.availableGeometry()
-        self.setMaximumWidth(max(480, min(680, avail.width() - 24)))
-        self.setMaximumHeight(max(360, avail.height() - 24))
-        if self.width() > self.maximumWidth() or self.height() > self.maximumHeight():
-            self.resize(
-                min(self.width(), self.maximumWidth()),
-                min(self.height(), self.maximumHeight()),
-            )
+        max_w = min(680, max(320, avail.width() - 24))
+        max_h = max(240, avail.height() - 24)
+        # Shrink the minimum alongside the maximum: a minimum above the maximum
+        # would push the effective maximum back up and clip the dialog again.
+        self.setMinimumSize(min(620, max_w), min(440, max_h))
+        self.setMaximumSize(max_w, max_h)
+        if self.width() > max_w or self.height() > max_h:
+            self.resize(min(self.width(), max_w), min(self.height(), max_h))
 
     def _refresh_download_buttons(self) -> None:
         busy = bool(self._downloads)
