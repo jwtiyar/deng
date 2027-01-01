@@ -90,6 +90,7 @@ jobs:
           with gzip.open(sys.argv[1], "rb") as src, open(sys.argv[2], "wb") as dst:
               shutil.copyfileobj(src, dst)
           PY
+          cp LICENSE THIRD_PARTY_NOTICES.md "dist-pkg/Deng/"
 
       - name: Bundle ASR model when available
         shell: bash
