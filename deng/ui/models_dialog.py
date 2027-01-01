@@ -93,6 +93,7 @@ class ModelsDialog(QDialog):
         self._on_download = on_download
         self._downloads: dict[str, QThread] = {}
         self._download_buttons: dict[str, QPushButton] = {}
+        self._list_height_boost = 0
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 18)
@@ -234,14 +235,14 @@ class ModelsDialog(QDialog):
         QTimer.singleShot(0, self._reveal_selection)
         self._refresh_download_buttons()
 
-    def _reveal_selection(self) -> None:
+    def _reveal_selection(self, _pass: int = 0) -> None:
         """After the layout settles: refit the list height, then show the selected row."""
         before = self.model_list.height()
         self._sync_list_height()
         self._scroll_selection_into_view(self.model_list.currentItem())
-        if self.model_list.height() != before:
-            # The height moved again; give the layout one more pass.
-            QTimer.singleShot(0, self._reveal_selection)
+        if self.model_list.height() != before and _pass < 3:
+            # The height moved again; give the layout another pass, bounded.
+            QTimer.singleShot(0, lambda: self._reveal_selection(_pass + 1))
 
     def _sync_list_height(self) -> None:
         """Fit the list to its content so only the dialog's outer scroll bar scrolls."""
@@ -259,8 +260,13 @@ class ModelsDialog(QDialog):
         # (spacing and margin rounding scale with row count), so pad per row and
         # absorb any range the list's own scroll bar already reports.
         total += 2 * rows + 4
-        total += self.model_list.verticalScrollBar().maximum()
-        self.model_list.setFixedHeight(total)
+        # Absorb any measured overflow permanently (monotonic boost): adding the
+        # current scroll maximum only for one pass would let the height
+        # oscillate between compensated and uncompensated on the next pass.
+        self._list_height_boost = max(
+            self._list_height_boost, self.model_list.verticalScrollBar().maximum()
+        )
+        self.model_list.setFixedHeight(total + self._list_height_boost)
 
     def _scroll_selection_into_view(self, current: QListWidgetItem | None) -> None:
         """Keep the selected row inside the outer scroll area on keyboard navigation."""
@@ -336,6 +342,11 @@ class ModelsDialog(QDialog):
             self._set_status("Download complete. Pick a model and press Use Selected.")
         self._refresh_list()
         self._refresh_download_buttons()
+
+    def resizeEvent(self, event) -> None:  # noqa: D102 - keep the selection visible while resizing
+        super().resizeEvent(event)
+        if self.isVisible():
+            QTimer.singleShot(0, self._reveal_selection)
 
     def _allow_close(self) -> bool:
         if not self._downloads:

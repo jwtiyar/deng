@@ -404,6 +404,12 @@ class ModelsDialogLayoutTests(unittest.TestCase):
         self.assertLessEqual(dialog.height(), 196)
         self.assertLessEqual(dialog.maximumWidth(), 276)
         self.assertLessEqual(dialog.maximumHeight(), 196)
+        # Fixed controls stay reachable even at this size: at degenerate work
+        # areas the content minimum can exceed the clamp, so the last row may
+        # lose a few pixels - but the buttons must stay substantially visible.
+        close_top = dialog.btn_close.geometry().top()
+        self.assertGreater(dialog.height() - close_top, 16)
+        self.assertLess(dialog.btn_close.geometry().top(), dialog.height())
 
     def _current_row_visible(self, dialog) -> bool:
         scroll = dialog.findChild(QScrollArea)
@@ -437,10 +443,29 @@ class ModelsDialogLayoutTests(unittest.TestCase):
             _pump_until(self.app, lambda: self._current_row_visible(dialog)),
             "active model at the bottom must be visible after opening",
         )
+        current = dialog.model_list.currentItem()
+        self.assertIsNotNone(current)
+        self.assertIn("ACTIVE", current.text())
+        self.assertIn(self.entries[-1].name, current.text())
+        # Height calculation converges: pumping more events must not move it.
+        height = dialog.model_list.height()
+        _pump_until(self.app, lambda: False, timeout=0.2)
+        self.assertEqual(dialog.model_list.height(), height)
+        self.assertEqual(dialog.model_list.verticalScrollBar().maximum(), 0)
+        # Scroll away, then refresh: the selection must come back into view.
+        scroll = dialog.findChild(QScrollArea)
+        scroll.verticalScrollBar().setValue(0)
+        self.assertFalse(self._current_row_visible(dialog))
         dialog._refresh_list()
         self.assertTrue(
             _pump_until(self.app, lambda: self._current_row_visible(dialog)),
             "active model at the bottom must stay visible after refresh",
+        )
+        # Shrinking the dialog must keep the selected row visible too.
+        dialog.resize(QtCore.QSize(620, 360))
+        self.assertTrue(
+            _pump_until(self.app, lambda: self._current_row_visible(dialog)),
+            "selected model must stay visible after shrinking the dialog",
         )
 
     def test_settings_input_renders_dark(self):
@@ -457,8 +482,13 @@ class ModelsDialogLayoutTests(unittest.TestCase):
         dialog.show()
         self.app.processEvents()
         image = dialog.sample_dir_input.grab().toImage()
-        center = image.pixelColor(image.width() // 2, image.height() // 2)
-        self.assertLess(center.red(), 80, "settings path input should render on the dark theme, not native white")
+        # Sample the horizontal padding (inside the border, clear of text and
+        # caret) on both sides; the center pixel can land on a glyph.
+        for x in (5, image.width() - 6):
+            px = image.pixelColor(x, image.height() // 2)
+            self.assertLess(
+                px.red(), 80, f"settings path input should render dark at x={x}, not native white"
+            )
 
     def test_keyboard_selection_scrolls_into_view(self):
         for i in range(17):
