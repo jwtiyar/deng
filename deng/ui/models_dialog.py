@@ -229,7 +229,19 @@ class ModelsDialog(QDialog):
             self.model_list.setCurrentRow(selected_row)
         self._sync_buttons()
         self._sync_list_height()
+        # The setCurrentRow above may have requested a scroll while the list
+        # still had its pre-layout height; revisit after the layout settles.
+        QTimer.singleShot(0, self._reveal_selection)
         self._refresh_download_buttons()
+
+    def _reveal_selection(self) -> None:
+        """After the layout settles: refit the list height, then show the selected row."""
+        before = self.model_list.height()
+        self._sync_list_height()
+        self._scroll_selection_into_view(self.model_list.currentItem())
+        if self.model_list.height() != before:
+            # The height moved again; give the layout one more pass.
+            QTimer.singleShot(0, self._reveal_selection)
 
     def _sync_list_height(self) -> None:
         """Fit the list to its content so only the dialog's outer scroll bar scrolls."""
@@ -267,15 +279,16 @@ class ModelsDialog(QDialog):
     def showEvent(self, event) -> None:  # noqa: D102 - clamp to the screen so nothing is cut off
         super().showEvent(event)
         self._sync_list_height()
-        # Re-run after the layout pass settles: the first pass reveals any
-        # engine-level content slack the height formula must absorb.
-        QTimer.singleShot(0, self._sync_list_height)
+        # After the layout pass settles: absorb any engine-level content slack
+        # and reveal the selected row (its earlier scroll request may have
+        # been clamped by a stale scroll range).
+        QTimer.singleShot(0, self._reveal_selection)
         screen = self.screen() or QApplication.primaryScreen()
         if screen is None:
             return
         avail = screen.availableGeometry()
-        max_w = min(680, max(320, avail.width() - 24))
-        max_h = max(240, avail.height() - 24)
+        max_w = min(680, avail.width() - 24)
+        max_h = avail.height() - 24
         # Shrink the minimum alongside the maximum: a minimum above the maximum
         # would push the effective maximum back up and clip the dialog again.
         self.setMinimumSize(min(620, max_w), min(440, max_h))

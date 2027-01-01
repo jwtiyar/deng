@@ -24,6 +24,7 @@ from deng.samples import SampleExporter
 from deng.ui.controller import DengController
 from deng.ui.dialogs import ClearConfirmDialog, CommandEntry, CommandPaletteDialog
 from deng.ui.models_dialog import ModelsDialog
+from deng.ui.settings_dialog import SettingsDialog
 from deng.ui.theme import build_stylesheet, load_fonts
 from deng.ui.window import DengWindow
 
@@ -392,6 +393,72 @@ class ModelsDialogLayoutTests(unittest.TestCase):
         self.assertLessEqual(dialog.minimumHeight(), dialog.maximumHeight())
         self.assertLessEqual(dialog.height(), 376)
         self.assertLessEqual(dialog.width(), 576)
+
+    def test_dialog_fits_work_area_below_minimum(self):
+        dialog = self._dialog()
+        tiny = SimpleNamespace(availableGeometry=lambda: QtCore.QRect(0, 0, 300, 220))
+        with mock.patch.object(dialog, "screen", return_value=tiny):
+            dialog.show()
+            self.app.processEvents()
+        self.assertLessEqual(dialog.width(), 276)
+        self.assertLessEqual(dialog.height(), 196)
+        self.assertLessEqual(dialog.maximumWidth(), 276)
+        self.assertLessEqual(dialog.maximumHeight(), 196)
+
+    def _current_row_visible(self, dialog) -> bool:
+        scroll = dialog.findChild(QScrollArea)
+        item = dialog.model_list.currentItem()
+        if item is None:
+            return False
+        rect = dialog.model_list.visualItemRect(item)
+        top = dialog.model_list.viewport().mapTo(scroll.widget(), rect.topLeft()).y()
+        bottom = top + rect.height()
+        bar = scroll.verticalScrollBar()
+        return bottom <= bar.value() + scroll.viewport().height() + 1 and top >= bar.value() - 1
+
+    def test_active_model_revealed_on_open_and_refresh(self):
+        for i in range(17):
+            path = self.root / f"extra-{i}.tzf"
+            path.write_bytes(b"x")
+            self.entries.append(
+                ModelEntry(
+                    name=f"extra-{i}",
+                    format="tinyasr",
+                    path=path,
+                    size_bytes=39_000_000,
+                    managed=False,
+                )
+            )
+        self.active = self.entries[-1].path  # the ACTIVE model sits at the very bottom
+        dialog = self._dialog()
+        dialog.resize(QtCore.QSize(620, 440))
+        dialog.show()
+        self.assertTrue(
+            _pump_until(self.app, lambda: self._current_row_visible(dialog)),
+            "active model at the bottom must be visible after opening",
+        )
+        dialog._refresh_list()
+        self.assertTrue(
+            _pump_until(self.app, lambda: self._current_row_visible(dialog)),
+            "active model at the bottom must stay visible after refresh",
+        )
+
+    def test_settings_input_renders_dark(self):
+        sheet = build_stylesheet(self.fonts)
+        self.assertIn("QLineEdit#commandInput", sheet)
+        dialog = SettingsDialog(
+            current_sample_dir=self.root,
+            default_sample_dir=self.root,
+            fonts=self.fonts,
+            on_save_sample_dir=lambda p: None,
+            on_reset_sample_dir=lambda: None,
+        )
+        self.addCleanup(dialog.close)
+        dialog.show()
+        self.app.processEvents()
+        image = dialog.sample_dir_input.grab().toImage()
+        center = image.pixelColor(image.width() // 2, image.height() // 2)
+        self.assertLess(center.red(), 80, "settings path input should render on the dark theme, not native white")
 
     def test_keyboard_selection_scrolls_into_view(self):
         for i in range(17):
