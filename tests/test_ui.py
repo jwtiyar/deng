@@ -868,6 +868,37 @@ class ModelsDialogDownloadTests(unittest.TestCase):
         dialog.shutdown_downloads(wait_ms=300)
         self.assertFalse(thread.isRunning())
 
+    def test_progress_events_throttled_per_percent(self):
+        import threading
+
+        from deng.ui.models_dialog import _DownloadWorker
+
+        worker = _DownloadWorker(None, lambda *a: None, threading.Event())
+        for _ in range(50):
+            worker._progress(0.42, "Downloading test model")
+        events = worker.take_events()
+        self.assertEqual(len([e for e in events if e[0] == "progress"]), 1)
+        # A different percent still gets through.
+        worker._progress(0.43, "Downloading test model")
+        self.assertEqual(len(worker.take_events()), 1)
+
+    def test_drain_coalesces_progress_events(self):
+        import threading
+
+        from deng.ui.models_dialog import _DownloadWorker
+
+        dialog = self._dialog(lambda *a: None)
+        worker = _DownloadWorker(None, lambda *a: None, threading.Event())
+        for frac in (0.1, 0.2, 0.3):
+            worker._emit(("progress", frac, "Downloading test model"))
+        dialog._workers["p"] = worker
+        dialog._downloads["p"] = object()
+        dialog._drain_download_events()
+        # Only the newest fraction is applied; the queue is fully drained.
+        self.assertEqual(dialog.progress_bar.value(), 30)
+        self.assertIn("30%", dialog.status_label.text())
+        self.assertEqual(worker.take_events(), [])
+
     def test_progress_bar_tracks_download(self):
         import threading
 

@@ -37,6 +37,14 @@ from .theme import FontFamilies
 _ROLE_ENTRY = Qt.ItemDataRole.UserRole
 _CANCELLED_MARK = "__cancelled__"
 
+_NO_DONE = object()
+
+# Threads parked at process exit after refusing both cooperative and forced
+# shutdown; holding them prevents QThread destruction aborts.
+_PARKED_THREADS: set = set()
+
+
+
 
 class _DownloadWorker(QObject):
     """Runs a preset download off the GUI thread.
@@ -52,6 +60,7 @@ class _DownloadWorker(QObject):
         self._cancel_event = cancel_event
         self._lock = threading.Lock()
         self._events: list[tuple] = []
+        self._last_percent = -1
 
     def _emit(self, event: tuple) -> None:
         with self._lock:
@@ -65,6 +74,12 @@ class _DownloadWorker(QObject):
             return events
 
     def _progress(self, frac: float, msg: str) -> None:
+        # Throttle at the source: incremental reads can be tiny, and the
+        # GUI only repaints per-percent anyway.
+        percent = int(frac * 100)
+        if percent == self._last_percent:
+            return
+        self._last_percent = percent
         self._emit(("progress", frac, msg))
 
     @Slot()
@@ -462,13 +477,27 @@ class ModelsDialog(QDialog):
         thread.start()
 
     def _drain_download_events(self) -> None:
-        """Apply queued worker events in FIFO order on the GUI thread."""
+        """Apply queued worker events in FIFO order on the GUI thread.
+
+        Progress events are coalesced: only the newest fraction per drain
+        is applied, so a burst of tiny incremental reads cannot flood the
+        GUI with redundant repaints.
+        """
         for preset_id, worker in list(self._workers.items()):
-            for event in worker.take_events():
+            events = worker.take_events()
+            if not events:
+                continue
+            last_progress = None
+            done_error = _NO_DONE
+            for event in events:
                 if event[0] == "progress":
-                    self._apply_download_progress(event[1], event[2])
+                    last_progress = event
                 else:
-                    self._download_done(preset_id, event[1])
+                    done_error = event[1]
+            if done_error is not _NO_DONE:
+                self._download_done(preset_id, done_error)
+            elif last_progress is not None:
+                self._apply_download_progress(last_progress[1], last_progress[2])
         if not self._downloads:
             if self._download_timer is not None:
                 self._download_timer.stop()
@@ -530,9 +559,16 @@ class ModelsDialog(QDialog):
             # connection setup, extraction, or validation can run longer.
             if not thread.wait(wait_ms):
                 # Last resort at process exit: the alternative is Qt
-                # aborting on destruction of a running QThread.
+                # aborting on destruction of a running QThread. Installs
+                # are committed via a rename-aside swap, so even here the
+                # previous model cannot be lost.
                 thread.terminate()
-                thread.wait(5000)
+                if not thread.wait(5000):
+                    # Truly stuck: park it so destroying the dialog cannot
+                    # abort the process on a running QThread.
+                    thread.setParent(None)
+                    _PARKED_THREADS.add(thread)
+                    thread.finished.connect(lambda t=thread: _PARKED_THREADS.discard(t))
 
     def _allow_close(self) -> bool:
         if not self._downloads:

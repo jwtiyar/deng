@@ -366,12 +366,16 @@ def delete_managed_model(
         relative = raw_target.relative_to(raw_root)
     except ValueError:
         relative = None
-    if relative is not None:
-        probe = raw_root
-        for part in relative.parts[:-1]:
-            probe = probe / part
-            if probe.is_symlink():
-                raise ModelStoreError("Refusing to delete through a symlinked folder.")
+    if relative is None or not relative.parts:
+        # Not lexically inside the store: an external alias through a
+        # symlink could otherwise resolve into the store and delete a real
+        # in-store model.
+        raise ModelStoreError("Only models in Deng's model folder can be deleted.")
+    probe = raw_root
+    for part in relative.parts[:-1]:
+        probe = probe / part
+        if probe.is_symlink():
+            raise ModelStoreError("Refusing to delete through a symlinked folder.")
     resolved_root = raw_root.resolve()
     resolved_target = raw_target.resolve()
     if resolved_target == resolved_root or not resolved_target.is_relative_to(resolved_root):

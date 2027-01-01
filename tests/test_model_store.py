@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import struct
 import tempfile
 import unittest
@@ -297,6 +298,27 @@ class ModelStoreTests(unittest.TestCase):
             self.assertIn("symlinked folder", str(ctx.exception))
             self.assertTrue(victim.exists())
 
+    def test_delete_via_external_symlink_alias_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            models_dir = Path(tmp) / "managed"
+            models_dir.mkdir()
+            victim = models_dir / "real-model.tzf"
+            _write_tzf(victim)
+            alias = Path(tmp) / "alias.tzf"
+            alias.symlink_to(victim)
+            entry = ModelEntry(
+                name="alias",
+                format="tinyasr",
+                path=alias,
+                size_bytes=68,
+                managed=False,
+            )
+            # Lexically outside the store even though it resolves inside:
+            # the alias must not delete the real in-store model.
+            with self.assertRaises(ModelStoreError):
+                delete_managed_model(entry, models_dir)
+            self.assertTrue(victim.exists())
+
     def test_gguf_adapter_invokes_cli_and_cleans_wav(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -326,6 +348,47 @@ class ModelStoreTests(unittest.TestCase):
             self.assertIn("--timestamps", seen_args)
             self.assertIn("none", seen_args)
             self.assertFalse(Path(seen_args[-1]).exists())
+
+
+class CommitInstallTests(unittest.TestCase):
+    """The rename-aside install swap in deng.provision."""
+
+    def test_swap_replaces_previous_model_and_clears_backup(self) -> None:
+        from deng.provision import _commit_install
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "ct2-ckb"
+            target.mkdir()
+            (target / "model.bin").write_bytes(b"old")
+            src = root / "new-ckpt"
+            src.mkdir()
+            (src / "model.bin").write_bytes(b"new")
+            _commit_install(src, target, copy_source=False)
+            self.assertEqual((target / "model.bin").read_bytes(), b"new")
+            self.assertFalse((root / "ct2-ckb.deng-old").exists())
+
+    def test_failed_install_restores_previous_model(self) -> None:
+        from deng.provision import _commit_install
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "ct2-ckb"
+            target.mkdir()
+            (target / "model.bin").write_bytes(b"old")
+            src = root / "new-ckpt"
+            src.mkdir()
+            unreadable = src / "model.bin"
+            unreadable.write_bytes(b"new")
+            unreadable.chmod(0o000)
+            try:
+                with self.assertRaises((shutil.Error, PermissionError)):
+                    _commit_install(src, target, copy_source=True)
+            finally:
+                unreadable.chmod(0o644)
+            # The previous model must be back in place.
+            self.assertEqual((target / "model.bin").read_bytes(), b"old")
+            self.assertFalse((root / "ct2-ckb.deng-old").exists())
 
 
 if __name__ == "__main__":

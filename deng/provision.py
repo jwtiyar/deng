@@ -251,6 +251,40 @@ def _open_response(url, cancelled):
         raise
 
 
+def _commit_install(source: Path, target: Path, *, copy_source: bool) -> None:
+    """Install a checkpoint at target without a window where it is missing.
+
+    A previous model is renamed aside first and removed only after the new
+    one is in place, so an interrupted install (crash, forced thread
+    termination) can never destroy the existing model.
+    """
+    backup = target.with_name(target.name + ".deng-old")
+    if backup.is_dir():
+        shutil.rmtree(backup)
+    elif backup.exists():
+        backup.unlink()
+    if target.exists():
+        os.rename(target, backup)
+    try:
+        if copy_source:
+            shutil.copytree(source, target)
+        else:
+            shutil.move(str(source), target)
+    except Exception:
+        if backup.exists():
+            # Discard any partial copy before restoring the previous model.
+            if target.is_dir():
+                shutil.rmtree(target)
+            elif target.exists():
+                target.unlink()
+            os.rename(backup, target)
+        raise
+    if backup.is_dir():
+        shutil.rmtree(backup)
+    elif backup.exists():
+        backup.unlink()
+
+
 def download_model(
     dest_root: Path,
     url: str = DEFAULT_MODEL_URL,
@@ -310,9 +344,7 @@ def download_model(
                 if cancelled():
                     raise DownloadCancelled()
                 target = dest_root / "ct2-ckb"
-                if target.exists():
-                    shutil.rmtree(target)
-                shutil.copytree(extract_dir, target)
+                _commit_install(extract_dir, target, copy_source=True)
                 checkpoint = _from_directory(target, dest_root)
                 assert checkpoint is not None
                 throttled(1.0, "Model ready")
@@ -324,9 +356,7 @@ def download_model(
         if cancelled():
             raise DownloadCancelled()
         target = dest_root / source.name
-        if target.exists():
-            shutil.rmtree(target)
-        shutil.move(str(source), target)
+        _commit_install(source, target, copy_source=False)
         checkpoint = _from_directory(target, dest_root)
         if checkpoint is None:
             raise FileNotFoundError("Extracted checkpoint failed validation")
