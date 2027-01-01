@@ -222,6 +222,50 @@ class ModelStoreTests(unittest.TestCase):
             self.assertTrue((victim / "model.bin").exists())
             self.assertTrue(link.is_symlink())
 
+    def test_delete_stale_file_entry_replaced_by_directory_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            models_dir = Path(tmp) / "managed"
+            models_dir.mkdir()
+            tzf = models_dir / "ku.tzf"
+            _write_tzf(tzf)
+            entry = ModelEntry(
+                name="ku",
+                format="tinyasr",
+                path=tzf,
+                size_bytes=68,
+                managed=True,
+            )
+            # Stale entry: the file was replaced by an unrelated directory.
+            tzf.unlink()
+            tzf.mkdir()
+            (tzf / "unrelated.txt").write_text("keep me", encoding="utf-8")
+            with self.assertRaises(ModelStoreError):
+                delete_managed_model(entry, models_dir)
+            self.assertTrue((tzf / "unrelated.txt").exists())
+
+    def test_delete_through_symlinked_parent_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            models_dir = Path(tmp) / "managed"
+            models_dir.mkdir()
+            victim = models_dir / "real-model.tzf"
+            _write_tzf(victim)
+            sub = models_dir / "tinyasr-ku"
+            sub.mkdir()
+            sub.rmdir()
+            # The intermediate folder is swapped for a symlink pointing at
+            # the store root: entry paths through it resolve to other models.
+            sub.symlink_to(models_dir, target_is_directory=True)
+            entry = ModelEntry(
+                name="ku",
+                format="tinyasr",
+                path=sub / "real-model.tzf",
+                size_bytes=68,
+                managed=False,
+            )
+            with self.assertRaises(ModelStoreError):
+                delete_managed_model(entry, models_dir)
+            self.assertTrue(victim.exists())
+
     def test_gguf_adapter_invokes_cli_and_cleans_wav(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -346,11 +346,30 @@ def delete_managed_model(
     active_path: Path | None = None,
 ) -> None:
     """Delete an app-managed model inside models_dir. Never touches external or active models."""
+    raw_root = Path(models_dir).expanduser()
     raw_target = entry.path.expanduser()
     if raw_target.is_symlink():
         # A swapped entry must not redirect deletion at its target.
         raise ModelStoreError("Refusing to delete a symlinked model entry.")
-    resolved_root = Path(models_dir).expanduser().resolve()
+    # A stale entry may no longer match its expected type: TinyASR/GGUF
+    # models are files, CT2 models are folders.
+    if entry.format in ("tinyasr", "gguf") and not raw_target.is_file():
+        raise ModelStoreError(f"Model entry is not a file anymore; refusing to delete: {entry.path}")
+    if entry.format == "ct2" and not raw_target.is_dir():
+        raise ModelStoreError(f"Model entry is not a folder anymore; refusing to delete: {entry.path}")
+    # A symlinked folder between the store root and the entry must not
+    # redirect deletion at another in-store model.
+    try:
+        relative = raw_target.relative_to(raw_root)
+    except ValueError:
+        relative = None
+    if relative is not None:
+        probe = raw_root
+        for part in relative.parts[:-1]:
+            probe = probe / part
+            if probe.is_symlink():
+                raise ModelStoreError("Refusing to delete through a symlinked folder.")
+    resolved_root = raw_root.resolve()
     resolved_target = raw_target.resolve()
     if resolved_target == resolved_root or not resolved_target.is_relative_to(resolved_root):
         raise ModelStoreError("Only models in Deng's model folder can be deleted.")

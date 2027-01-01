@@ -825,6 +825,27 @@ class ModelsDialogDownloadTests(unittest.TestCase):
             "wound-down download must clear its bookkeeping",
         )
 
+    def test_shutdown_downloads_stops_workers_before_destroy(self):
+        import threading
+
+        started = threading.Event()
+
+        def fake_run(preset, progress, should_cancel=None):
+            started.set()
+            while should_cancel is not None and not should_cancel():
+                time.sleep(0.01)
+
+        dialog = self._dialog(fake_run)
+        dialog.show()
+        self._download_button(dialog, "Download").click()
+        self.app.processEvents()
+        self.assertTrue(started.wait(2))
+        thread = next(iter(dialog._downloads.values()))
+        self.assertTrue(thread.isRunning())
+        # Application exit path: workers must terminate before destruction.
+        dialog.shutdown_downloads()
+        self.assertFalse(thread.isRunning())
+
     def test_progress_bar_tracks_download(self):
         import threading
 

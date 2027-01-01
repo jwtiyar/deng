@@ -451,6 +451,11 @@ class ModelsDialog(QDialog):
             self._download_timer = QTimer(self)
             self._download_timer.setInterval(50)
             self._download_timer.timeout.connect(self._drain_download_events)
+            app = QApplication.instance()
+            if app is not None:
+                # Workers must terminate before this dialog can be destroyed
+                # at application exit, or Qt aborts on a running QThread.
+                app.aboutToQuit.connect(self.shutdown_downloads)
         if not self._download_timer.isActive():
             self._download_timer.start()
         self._refresh_download_buttons()
@@ -503,6 +508,27 @@ class ModelsDialog(QDialog):
     def has_active_downloads(self) -> bool:
         """True while a download worker is still running."""
         return bool(self._downloads)
+
+    def shutdown_downloads(self) -> None:
+        """Stop all download workers before the dialog can be destroyed.
+
+        Runs on application exit: a running QThread must never outlive its
+        parent dialog, or Qt aborts the process. Cancel events make the
+        worker return promptly (bounded by the socket stall timeout), and
+        quit() ends the thread's event loop even though the drain timer no
+        longer fires once the event loop is shutting down.
+        """
+        if self._download_timer is not None:
+            self._download_timer.stop()
+        for event in self._cancel_events.values():
+            event.set()
+        for thread in list(self._downloads.values()):
+            if thread is None:
+                continue
+            thread.quit()
+            # A stalled read fails within the 15s socket timeout; 20s
+            # guarantees the thread is finished in every case.
+            thread.wait(20000)
 
     def _allow_close(self) -> bool:
         if not self._downloads:
