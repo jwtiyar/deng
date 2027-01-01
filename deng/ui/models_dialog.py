@@ -1,10 +1,10 @@
-"""Native Qt 6 Model Manager dialog for importing and switching CT2 and GGUF models."""
+"""Native Qt 6 Model Manager dialog for importing, downloading, and switching models."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
 from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
@@ -19,9 +19,37 @@ from PySide6.QtWidgets import (
 )
 
 from ..model_store import ModelEntry, format_size
+from ..provision import (
+    MODEL_CATALOG,
+    ModelPreset,
+    describe_model_entry,
+    preset_installed,
+)
 from .theme import FontFamilies
 
 _ROLE_ENTRY = Qt.ItemDataRole.UserRole
+
+
+class _DownloadWorker(QObject):
+    """Runs a preset download off the GUI thread and reports back via signals."""
+
+    progress = Signal(float, str)
+    finished_ok = Signal()
+    failed = Signal(str)
+
+    def __init__(self, preset: ModelPreset, run) -> None:
+        super().__init__()
+        self._preset = preset
+        self._run = run
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            self._run(self._preset, lambda frac, msg: self.progress.emit(frac, msg))
+        except Exception as exc:  # noqa: BLE001 - surfaced verbatim to the UI
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
+        else:
+            self.finished_ok.emit()
 
 
 class ModelsDialog(QDialog):
@@ -33,12 +61,15 @@ class ModelsDialog(QDialog):
         entries: list[ModelEntry],
         active_path: Path | None,
         fonts: FontFamilies,
+        models_dir: Path,
+        asr_root: Path | None = None,
         on_import_ct2_dir,
         on_import_ct2_zip,
         on_import_gguf,
         on_use,
         on_delete,
         on_refresh,
+        on_download=None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -47,12 +78,17 @@ class ModelsDialog(QDialog):
         self.setMinimumSize(620, 440)
         self._fonts = fonts
         self._active_path = active_path.resolve() if active_path is not None else None
+        self._models_dir = Path(models_dir)
+        self._asr_root = asr_root
         self._on_import_ct2_dir = on_import_ct2_dir
         self._on_import_ct2_zip = on_import_ct2_zip
         self._on_import_gguf = on_import_gguf
         self._on_use = on_use
         self._on_delete = on_delete
         self._on_refresh = on_refresh
+        self._on_download = on_download
+        self._downloads: dict[str, QThread] = {}
+        self._download_buttons: dict[str, QPushButton] = {}
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 18)
@@ -64,7 +100,8 @@ class ModelsDialog(QDialog):
 
         hint = QLabel(
             "Import CTranslate2 folders/ZIPs (config.json, model.bin, vocabulary.json) "
-            "or transcribe.cpp GGUF (.gguf) files. Legacy whisper.cpp .bin files are not supported."
+            "or transcribe.cpp GGUF (.gguf) files, or download a model below. "
+            "Legacy whisper.cpp .bin files are not supported."
         )
         hint.setObjectName("dialogBody")
         hint.setWordWrap(True)
@@ -75,6 +112,37 @@ class ModelsDialog(QDialog):
         self.model_list.currentItemChanged.connect(self._sync_buttons)
         self.model_list.itemDoubleClicked.connect(lambda _item: self._use_selected())
         layout.addWidget(self.model_list, 1)
+
+        download_header = QLabel("Available to Download")
+        download_header.setObjectName("dialogBody")
+        layout.addWidget(download_header)
+
+        for preset in MODEL_CATALOG:
+            preset_box = QWidget()
+            preset_layout = QVBoxLayout(preset_box)
+            preset_layout.setContentsMargins(0, 0, 0, 0)
+            preset_layout.setSpacing(2)
+
+            name_row = QHBoxLayout()
+            name_row.setSpacing(8)
+            name_label = QLabel(f"{preset.name}   [{preset.format.upper()} · {preset.size_label}]")
+            name_label.setObjectName("dialogBody")
+            name_row.addWidget(name_label, 1)
+            download_btn = QPushButton("Download")
+            download_btn.setObjectName("retryButton")
+            download_btn.clicked.connect(
+                lambda checked=False, p=preset: self._start_download(p)
+            )
+            self._download_buttons[preset.id] = download_btn
+            name_row.addWidget(download_btn)
+            preset_layout.addLayout(name_row)
+
+            desc_label = QLabel(preset.description)
+            desc_label.setObjectName("dialogBody")
+            desc_label.setWordWrap(True)
+            preset_layout.addWidget(desc_label)
+
+            layout.addWidget(preset_box)
 
         self.status_label = QLabel("")
         self.status_label.setObjectName("dialogBody")
@@ -116,6 +184,7 @@ class ModelsDialog(QDialog):
         layout.addLayout(action_row)
 
         self.set_entries(entries, active_path)
+        self._refresh_download_buttons()
 
     def set_entries(self, entries: list[ModelEntry], active_path: Path | None) -> None:
         self._active_path = active_path.resolve() if active_path is not None else None
@@ -123,10 +192,13 @@ class ModelsDialog(QDialog):
         selected_row = 0
         for idx, entry in enumerate(entries):
             is_active = self._active_path is not None and entry.path.resolve() == self._active_path
-            badge = "GGUF" if entry.format == "gguf" else "CT2"
+            badge = {"gguf": "GGUF", "tinyasr": "TINYASR"}.get(entry.format, "CT2")
             source = "imported" if entry.managed else "workspace"
             active_tag = "  ·  ACTIVE" if is_active else ""
             text = f"{entry.name}   [{badge} · {format_size(entry.size_bytes)} · {source}]{active_tag}"
+            description = describe_model_entry(entry.name, entry.path)
+            if description:
+                text += f"\n{description}"
             item = QListWidgetItem(text)
             item.setData(_ROLE_ENTRY, entry)
             self.model_list.addItem(item)
@@ -135,6 +207,62 @@ class ModelsDialog(QDialog):
         if entries:
             self.model_list.setCurrentRow(selected_row)
         self._sync_buttons()
+        self._refresh_download_buttons()
+
+    def _refresh_download_buttons(self) -> None:
+        busy = bool(self._downloads)
+        for preset_id, button in self._download_buttons.items():
+            preset = next(p for p in MODEL_CATALOG if p.id == preset_id)
+            if preset_installed(preset, self._models_dir, self._asr_root):
+                button.setText("Installed")
+                button.setEnabled(False)
+            else:
+                button.setText("Download")
+                button.setEnabled(not busy and self._on_download is not None)
+
+    def _start_download(self, preset: ModelPreset) -> None:
+        if self._on_download is None or preset.id in self._downloads:
+            return
+        self._set_status(f"Downloading {preset.name}…")
+        thread = QThread(self)
+        worker = _DownloadWorker(preset, self._on_download)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.progress.connect(
+            lambda frac, msg: self._set_status(f"{msg} ({frac:.0%})")
+        )
+        worker.finished_ok.connect(lambda pid=preset.id: self._download_done(pid, None))
+        worker.failed.connect(lambda err, pid=preset.id: self._download_done(pid, err))
+        thread.finished.connect(worker.deleteLater)
+        self._downloads[preset.id] = thread
+        self._refresh_download_buttons()
+        thread.start()
+
+    def _download_done(self, preset_id: str, error: str | None) -> None:
+        thread = self._downloads.pop(preset_id, None)
+        if thread is not None:
+            thread.quit()
+            thread.wait(5000)
+        if error:
+            self._set_status(f"Download failed: {error}")
+        else:
+            self._set_status("Download complete. Pick a model and press Use Selected.")
+        self._refresh_list()
+        self._refresh_download_buttons()
+
+    def _allow_close(self) -> bool:
+        if not self._downloads:
+            return True
+        self._set_status("A download is still in progress. Wait for it to finish.")
+        return False
+
+    def accept(self) -> None:  # noqa: D102 - guard against active downloads
+        if self._allow_close():
+            super().accept()
+
+    def reject(self) -> None:  # noqa: D102 - guard against active downloads
+        if self._allow_close():
+            super().reject()
 
     def _current_entry(self) -> ModelEntry | None:
         item = self.model_list.currentItem()

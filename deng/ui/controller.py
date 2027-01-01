@@ -13,6 +13,7 @@ from PySide6.QtGui import QGuiApplication
 from ..audio import MicrophoneRecorder, load_whisper, play_audio
 from ..core import CoreError, DengCore
 from ..gguf import GgufWhisperAdapter
+from ..tinyasr import TinyAsrAdapter
 from ..model_store import (
     ModelEntry,
     delete_managed_model,
@@ -23,7 +24,16 @@ from ..model_store import (
     load_active_model,
     save_active_model,
 )
-from ..provision import ensure_checkpoint, sample_data_dir, user_data_dir, user_models_dir
+from ..provision import (
+    ModelPreset,
+    download_model,
+    download_tzf_model,
+    ensure_checkpoint,
+    preset_dest_path,
+    sample_data_dir,
+    user_data_dir,
+    user_models_dir,
+)
 from ..samples import SampleExporter, SampleExportError
 from ..settings import (
     AppSettings,
@@ -35,6 +45,8 @@ from ..settings import (
 
 
 def _load_model_entry(entry: ModelEntry) -> Any:
+    if entry.format == "tinyasr":
+        return TinyAsrAdapter(entry.path)
     if entry.format == "gguf":
         return GgufWhisperAdapter(entry.path)
     return load_whisper(entry.path)
@@ -298,6 +310,32 @@ class DengController(QObject):
     def list_available_models(self) -> tuple[list[ModelEntry], Path | None]:
         active_path = self._active_model.path if self._active_model is not None else None
         return list_models(user_models_dir(), self._asr_root), active_path
+
+    def models_paths(self) -> tuple[Path, Path | None]:
+        """Managed models dir and workspace ASR root used for catalog checks."""
+        return user_models_dir(), self._asr_root
+
+    def download_preset(self, preset: ModelPreset, progress=None) -> ModelEntry:
+        """Download and install a catalog preset. Safe to call on a worker thread."""
+        models_dir = user_models_dir()
+        if preset.format == "ct2":
+            checkpoint = download_model(models_dir, url=preset.url, progress=progress)
+            return ModelEntry(
+                name=checkpoint.name,
+                format="ct2",
+                path=checkpoint.path,
+                size_bytes=0,
+                managed=False,
+            )
+        dest = preset_dest_path(preset, models_dir)
+        download_tzf_model(preset.url, dest, progress=progress)
+        return ModelEntry(
+            name=dest.stem,
+            format="tinyasr",
+            path=dest,
+            size_bytes=dest.stat().st_size,
+            managed=False,
+        )
 
     def import_ct2_folder(self, src: Path) -> ModelEntry:
         return import_ct2_dir(src, user_models_dir())
