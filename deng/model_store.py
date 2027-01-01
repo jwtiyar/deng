@@ -345,11 +345,11 @@ def delete_managed_model(
     models_dir: Path,
     active_path: Path | None = None,
 ) -> None:
-    """Delete a user-imported model inside models_dir. Never touches external or active models."""
+    """Delete an app-managed model inside models_dir. Never touches external or active models."""
     resolved_root = Path(models_dir).expanduser().resolve()
     resolved_target = entry.path.expanduser().resolve()
-    if not entry.managed or resolved_target.parent != resolved_root:
-        raise ModelStoreError("Only imported models in Deng's model folder can be deleted.")
+    if resolved_target == resolved_root or not resolved_target.is_relative_to(resolved_root):
+        raise ModelStoreError("Only models in Deng's model folder can be deleted.")
     if active_path is not None and resolved_target == Path(active_path).expanduser().resolve():
         raise ModelStoreError("Switch to another model before deleting the active model.")
     if resolved_target.is_dir():

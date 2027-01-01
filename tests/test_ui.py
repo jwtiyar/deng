@@ -358,6 +358,30 @@ class ModelsDialogLayoutTests(unittest.TestCase):
         self.assertFalse(scroll.widget().isAncestorOf(dialog.btn_gguf))
         self.assertFalse(scroll.widget().isAncestorOf(dialog.status_label))
 
+    def test_delete_enabled_for_models_inside_store_only(self):
+        dialog = self._dialog()
+        # Active model row: delete stays disabled even though it is in store.
+        dialog.model_list.setCurrentRow(0)
+        self.assertFalse(dialog.btn_delete.isEnabled())
+        # Downloaded preset inside the models dir: deletable.
+        dialog.model_list.setCurrentRow(1)
+        self.assertTrue(dialog.btn_delete.isEnabled())
+        # Workspace model outside the models dir: never deletable.
+        outside = Path(self.temp.name) / "kurdish-asr" / "ct2-ckb"
+        outside.mkdir(parents=True)
+        self.entries.append(
+            ModelEntry(
+                name="ct2-ckb",
+                format="ct2",
+                path=outside,
+                size_bytes=215_000_000,
+                managed=False,
+            )
+        )
+        dialog._refresh_list()
+        dialog.model_list.setCurrentRow(dialog.model_list.count() - 1)
+        self.assertFalse(dialog.btn_delete.isEnabled())
+
     def test_list_height_fits_content(self):
         dialog = self._dialog()
         dialog.show()

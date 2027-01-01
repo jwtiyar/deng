@@ -36,6 +36,10 @@ def _write_gguf(path: Path, version: int = 3, tensors: int = 4) -> None:
     path.write_bytes(b"GGUF" + struct.pack("<IQ", version, tensors) + b"\x00" * 16)
 
 
+def _write_tzf(path: Path) -> None:
+    path.write_bytes(b"TZF1" + b"\x00" * 64)
+
+
 class ModelStoreTests(unittest.TestCase):
     def test_validate_and_import_gguf(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -127,6 +131,38 @@ class ModelStoreTests(unittest.TestCase):
 
             delete_managed_model(imported, models_dir, active_path=ext_entry.path)
             self.assertFalse(imported.path.exists())
+
+    def test_delete_downloaded_tinyasr_preset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            models_dir = Path(tmp) / "managed"
+            sub = models_dir / "tinyasr-ku"
+            sub.mkdir(parents=True)
+            tzf = sub / "ku.tzf"
+            _write_tzf(tzf)
+
+            entries = list_models(models_dir, None)
+            entry = next(e for e in entries if e.format == "tinyasr")
+            # Downloaded presets live in a subfolder and are scanned as
+            # unmanaged, but they are still inside Deng's model folder and
+            # must be deletable.
+            self.assertFalse(entry.managed)
+            delete_managed_model(entry, models_dir)
+            self.assertFalse(tzf.exists())
+
+            # A path escape attempt outside models_dir must stay rejected.
+            outside = Path(tmp) / "elsewhere" / "ku.tzf"
+            outside.parent.mkdir()
+            _write_tzf(outside)
+            outside_entry = entry.__class__(
+                name="ku",
+                format="tinyasr",
+                path=outside,
+                size_bytes=68,
+                managed=False,
+            )
+            with self.assertRaises(ModelStoreError):
+                delete_managed_model(outside_entry, models_dir)
+            self.assertTrue(outside.exists())
 
     def test_gguf_adapter_invokes_cli_and_cleans_wav(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

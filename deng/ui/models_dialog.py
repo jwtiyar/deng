@@ -527,8 +527,15 @@ class ModelsDialog(QDialog):
             self.btn_delete.setEnabled(False)
             return
         is_active = self._active_path is not None and entry.path.resolve() == self._active_path
+        in_store = (
+            entry.path.expanduser().resolve().is_relative_to(
+                self._models_dir.expanduser().resolve()
+            )
+        )
         self.btn_use.setEnabled(not is_active)
-        self.btn_delete.setEnabled(entry.managed and not is_active)
+        # Anything Deng installed into its model folder is deletable:
+        # imported models and downloaded presets alike.
+        self.btn_delete.setEnabled(in_store and not is_active)
 
     def _set_status(self, message: str) -> None:
         self.status_label.setText(message)
@@ -600,7 +607,7 @@ class ModelsDialog(QDialog):
             return
         reply = QMessageBox.question(
             self,
-            "Delete imported model",
+            "Delete model",
             f"Delete {entry.name} from Deng's model folder?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
