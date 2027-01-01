@@ -793,6 +793,38 @@ class ModelsDialogDownloadTests(unittest.TestCase):
         self.assertFalse(dialog.progress_bar.isVisible())
         self.assertEqual(self._download_button(dialog, "Download").isEnabled(), True)
 
+    def test_cancel_pending_allows_closing_dialog(self):
+        import threading
+
+        started = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def fake_run(preset, progress, should_cancel=None):
+            started.set()
+            release.wait(5)
+
+        dialog = self._dialog(fake_run)
+        dialog.show()
+        self._download_button(dialog, "Download").click()
+        self.app.processEvents()
+        self.assertTrue(started.wait(2))
+        # While transferring and not cancelled, close is refused.
+        self.assertFalse(dialog.close())
+        self.assertTrue(dialog.isVisible())
+        # After pressing Cancel, close is allowed even while the worker
+        # winds down (a stalled server can hold the transfer open).
+        self._download_button(dialog, "Cancel").click()
+        self.app.processEvents()
+        self.assertTrue(dialog.close())
+        self.assertFalse(dialog.isVisible())
+        # The worker still finishes cleanly in the background.
+        release.set()
+        self.assertTrue(
+            _pump_until(self.app, lambda: not dialog._downloads),
+            "wound-down download must clear its bookkeeping",
+        )
+
     def test_progress_bar_tracks_download(self):
         import threading
 

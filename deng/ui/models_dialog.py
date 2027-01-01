@@ -500,8 +500,17 @@ class ModelsDialog(QDialog):
             reveal = self._keep_selection_visible
             QTimer.singleShot(0, lambda r=reveal: self._reveal_selection(reveal=r))
 
+    def has_active_downloads(self) -> bool:
+        """True while a download worker is still running."""
+        return bool(self._downloads)
+
     def _allow_close(self) -> bool:
         if not self._downloads:
+            return True
+        if self._cancel_pending:
+            # Cancel was pressed; the worker winds down in the background
+            # (the event timer keeps draining) and the dialog may close even
+            # if a stalled server holds the transfer open.
             return True
         self._set_status("A download is still in progress. Press Cancel or wait for it to finish.")
         return False

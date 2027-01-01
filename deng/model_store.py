@@ -346,8 +346,12 @@ def delete_managed_model(
     active_path: Path | None = None,
 ) -> None:
     """Delete an app-managed model inside models_dir. Never touches external or active models."""
+    raw_target = entry.path.expanduser()
+    if raw_target.is_symlink():
+        # A swapped entry must not redirect deletion at its target.
+        raise ModelStoreError("Refusing to delete a symlinked model entry.")
     resolved_root = Path(models_dir).expanduser().resolve()
-    resolved_target = entry.path.expanduser().resolve()
+    resolved_target = raw_target.resolve()
     if resolved_target == resolved_root or not resolved_target.is_relative_to(resolved_root):
         raise ModelStoreError("Only models in Deng's model folder can be deleted.")
     if active_path is not None:
@@ -364,6 +368,8 @@ def delete_managed_model(
         shutil.rmtree(resolved_target)
     elif resolved_target.is_file():
         resolved_target.unlink()
+    else:
+        raise ModelStoreError("Refusing to delete an unrecognized model entry.")
 
 
 def load_active_model(data_dir: Path) -> ModelEntry | None:

@@ -201,6 +201,27 @@ class ModelStoreTests(unittest.TestCase):
                 delete_managed_model(file_entry, models_dir, active_path=active_dir)
             self.assertTrue((active_dir / "model.bin").exists())
 
+    def test_delete_symlinked_entry_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            models_dir = Path(tmp) / "managed"
+            models_dir.mkdir()
+            victim = models_dir / "ct2-ckb"
+            _write_ct2(victim)
+            link = models_dir / "ku.tzf"
+            link.symlink_to(victim, target_is_directory=True)
+            entry = ModelEntry(
+                name="ku",
+                format="tinyasr",
+                path=link,
+                size_bytes=8,
+                managed=True,
+            )
+            with self.assertRaises(ModelStoreError):
+                delete_managed_model(entry, models_dir)
+            # The redirection target must be untouched.
+            self.assertTrue((victim / "model.bin").exists())
+            self.assertTrue(link.is_symlink())
+
     def test_gguf_adapter_invokes_cli_and_cleans_wav(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
