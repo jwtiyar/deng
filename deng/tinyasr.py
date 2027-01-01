@@ -97,6 +97,18 @@ def detect_tzf_lang(model_path: Path) -> str:
     return lang.get("lang.1") or lang.get("lang.0") or DEFAULT_TZF_LANG
 
 
+def find_silero_vad(model_path: Path) -> Path | None:
+    """Locate silero_vad.onnx next to the model or inside bundled resources."""
+    for candidate in (
+        model_path.parent / "silero_vad.onnx",
+        model_path.parent.parent / "silero_vad.onnx",
+        resource_dir() / "bin" / "silero_vad.onnx",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def extract_transcript_text(stdout: str) -> str:
     """Extract only the spoken transcript from tinyasr-cli stdout."""
     for line in stdout.splitlines():
@@ -145,15 +157,19 @@ class TinyAsrAdapter:
         wav_path = Path(wav_name)
         try:
             _write_pcm16_wav(wav_path, audio, sample_rate=16_000)
+            cmd = [
+                str(self.cli_path),
+                "--model",
+                str(self.model_path),
+                "--lang",
+                os.environ.get("DENG_TINYASR_LANG") or detect_tzf_lang(self.model_path),
+            ]
+            vad_path = find_silero_vad(self.model_path)
+            if vad_path is not None:
+                cmd.extend(["--vad", str(vad_path)])
+            cmd.append(str(wav_path))
             proc = subprocess.run(
-                [
-                    str(self.cli_path),
-                    "--model",
-                    str(self.model_path),
-                    "--lang",
-                    os.environ.get("DENG_TINYASR_LANG") or detect_tzf_lang(self.model_path),
-                    str(wav_path),
-                ],
+                cmd,
                 check=False,
                 capture_output=True,
                 text=True,

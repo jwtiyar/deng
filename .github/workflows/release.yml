@@ -61,8 +61,35 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: python -m pytest -q
 
+      - uses: dtolnay/rust-toolchain@stable
+
       - name: Bundle with PyInstaller
         run: pyinstaller deng.spec --noconfirm --distpath dist-pkg --workpath build
+
+      - name: Build and bundle tinyasr-cli + silero_vad.onnx
+        shell: bash
+        run: |
+          BIN_DIR="dist-pkg/Deng/_internal/bin"
+          mkdir -p "$BIN_DIR"
+          TINYASR_SRC="$RUNNER_TEMP/tinyasr-src"
+          rm -rf "$TINYASR_SRC"
+          git clone --depth 1 https://github.com/dkaraush/tinyasr.git "$TINYASR_SRC"
+          mkdir -p "$TINYASR_SRC/src/bin"
+          cp scripts/tinyasr-cli.rs "$TINYASR_SRC/src/bin/tinyasr-cli.rs"
+          cargo build --release --manifest-path "$TINYASR_SRC/Cargo.toml" --bin tinyasr-cli
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            cp "$TINYASR_SRC/target/release/tinyasr-cli.exe" "$BIN_DIR/tinyasr-cli.exe"
+          else
+            cp "$TINYASR_SRC/target/release/tinyasr-cli" "$BIN_DIR/tinyasr-cli"
+            chmod 755 "$BIN_DIR/tinyasr-cli"
+          fi
+          curl -fL --retry 3 -o "$RUNNER_TEMP/silero_vad.onnx.gz" \
+            https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/silero_vad.onnx.gz
+          python - "$RUNNER_TEMP/silero_vad.onnx.gz" "$BIN_DIR/silero_vad.onnx" <<'PY'
+          import gzip, shutil, sys
+          with gzip.open(sys.argv[1], "rb") as src, open(sys.argv[2], "wb") as dst:
+              shutil.copyfileobj(src, dst)
+          PY
 
       - name: Bundle ASR model when available
         shell: bash
