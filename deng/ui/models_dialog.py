@@ -6,14 +6,17 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -76,6 +79,7 @@ class ModelsDialog(QDialog):
         self.setObjectName("modalDialog")
         self.setWindowTitle("Models")
         self.setMinimumSize(620, 440)
+        self.setMaximumWidth(680)
         self._fonts = fonts
         self._active_path = active_path.resolve() if active_path is not None else None
         self._models_dir = Path(models_dir)
@@ -107,15 +111,27 @@ class ModelsDialog(QDialog):
         hint.setWordWrap(True)
         layout.addWidget(hint)
 
+        scroll = QScrollArea()
+        scroll.setObjectName("dialogScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(12)
+
         self.model_list = QListWidget()
         self.model_list.setObjectName("commandList")
+        self.model_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.model_list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self.model_list.setSpacing(2)
         self.model_list.currentItemChanged.connect(self._sync_buttons)
         self.model_list.itemDoubleClicked.connect(lambda _item: self._use_selected())
-        layout.addWidget(self.model_list, 1)
+        content_layout.addWidget(self.model_list)
 
         download_header = QLabel("Available to Download")
         download_header.setObjectName("dialogBody")
-        layout.addWidget(download_header)
+        content_layout.addWidget(download_header)
 
         for preset in MODEL_CATALOG:
             preset_box = QWidget()
@@ -142,7 +158,10 @@ class ModelsDialog(QDialog):
             desc_label.setWordWrap(True)
             preset_layout.addWidget(desc_label)
 
-            layout.addWidget(preset_box)
+            content_layout.addWidget(preset_box)
+
+        scroll.setWidget(content)
+        layout.addWidget(scroll, 1)
 
         self.status_label = QLabel("")
         self.status_label.setObjectName("dialogBody")
@@ -207,7 +226,37 @@ class ModelsDialog(QDialog):
         if entries:
             self.model_list.setCurrentRow(selected_row)
         self._sync_buttons()
+        self._sync_list_height()
         self._refresh_download_buttons()
+
+    def _sync_list_height(self) -> None:
+        """Fit the list to its content so only the dialog's outer scroll bar scrolls."""
+        model = self.model_list.model()
+        rows = model.rowCount() if model is not None else 0
+        if rows == 0:
+            self.model_list.setFixedHeight(64)
+            return
+        total = 0
+        for row in range(rows):
+            total += self.model_list.sizeHintForIndex(model.index(row, 0)).height()
+        total += self.model_list.spacing() * (rows - 1)
+        total += 2 * self.model_list.frameWidth() + 2
+        self.model_list.setFixedHeight(total)
+
+    def showEvent(self, event) -> None:  # noqa: D102 - clamp to the screen so nothing is cut off
+        super().showEvent(event)
+        self._sync_list_height()
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        self.setMaximumWidth(max(480, min(680, avail.width() - 24)))
+        self.setMaximumHeight(max(360, avail.height() - 24))
+        if self.width() > self.maximumWidth() or self.height() > self.maximumHeight():
+            self.resize(
+                min(self.width(), self.maximumWidth()),
+                min(self.height(), self.maximumHeight()),
+            )
 
     def _refresh_download_buttons(self) -> None:
         busy = bool(self._downloads)

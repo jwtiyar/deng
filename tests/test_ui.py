@@ -14,12 +14,14 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QScrollArea
 
 from deng.core import DengCore
+from deng.model_store import ModelEntry
 from deng.samples import SampleExporter
 from deng.ui.controller import DengController
 from deng.ui.dialogs import ClearConfirmDialog, CommandEntry, CommandPaletteDialog
+from deng.ui.models_dialog import ModelsDialog
 from deng.ui.theme import build_stylesheet, load_fonts
 from deng.ui.window import DengWindow
 
@@ -295,6 +297,90 @@ class NativeUITests(unittest.TestCase):
         grid_bottom = grid_wrap.geometry().bottom() + 1
         hw_top = self.window.hotwords_switch.mapTo(rail, self.window.hotwords_switch.rect().topLeft()).y()
         self.assertGreaterEqual(hw_top, grid_bottom)
+
+
+class ModelsDialogLayoutTests(unittest.TestCase):
+    """Regression tests for the models-dialog overflow and native list painting."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = _get_app()
+        cls.fonts = load_fonts()
+        cls.app.setStyleSheet(build_stylesheet(cls.fonts))
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / "models"
+        self.root.mkdir()
+        self.entries = []
+        for name in ("ku", "ckb-short", "ku-blend-0.85"):
+            path = self.root / f"{name}.tzf"
+            path.write_bytes(b"x")
+            self.entries.append(
+                ModelEntry(
+                    name=name,
+                    format="tinyasr",
+                    path=path,
+                    size_bytes=39_000_000,
+                    managed=False,
+                )
+            )
+        self.active = self.entries[0].path
+
+    def _dialog(self) -> ModelsDialog:
+        dialog = ModelsDialog(
+            entries=self.entries,
+            active_path=self.active,
+            fonts=self.fonts,
+            models_dir=self.root,
+            on_import_ct2_dir=lambda p: self.entries[0],
+            on_import_ct2_zip=lambda p: self.entries[0],
+            on_import_gguf=lambda p: self.entries[0],
+            on_use=lambda e: None,
+            on_delete=lambda e: None,
+            on_refresh=lambda: (self.entries, self.active),
+        )
+        self.addCleanup(dialog.close)
+        return dialog
+
+    def test_scroll_wraps_rows_and_keeps_actions_fixed(self):
+        dialog = self._dialog()
+        scroll = dialog.findChild(QScrollArea)
+        self.assertIsNotNone(scroll)
+        self.assertTrue(scroll.widgetResizable())
+        self.assertTrue(scroll.widget().isAncestorOf(dialog.model_list))
+        self.assertFalse(scroll.widget().isAncestorOf(dialog.btn_close))
+        self.assertFalse(scroll.widget().isAncestorOf(dialog.btn_gguf))
+        self.assertFalse(scroll.widget().isAncestorOf(dialog.status_label))
+
+    def test_list_height_fits_content(self):
+        dialog = self._dialog()
+        dialog.show()
+        self.app.processEvents()
+        total = sum(
+            dialog.model_list.visualItemRect(dialog.model_list.item(i)).height()
+            for i in range(dialog.model_list.count())
+        )
+        self.assertGreaterEqual(dialog.model_list.height(), total)
+        self.assertEqual(dialog.model_list.horizontalScrollBarPolicy(), Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+    def test_dialog_never_exceeds_screen(self):
+        dialog = self._dialog()
+        dialog.show()
+        self.app.processEvents()
+        screen = dialog.screen() or QApplication.primaryScreen()
+        avail = screen.availableGeometry()
+        self.assertLessEqual(dialog.maximumHeight(), avail.height() - 24)
+        self.assertLessEqual(dialog.height(), avail.height())
+        self.assertLessEqual(dialog.maximumWidth(), 680)
+
+    def test_theme_styles_inputs_and_list_items(self):
+        sheet = build_stylesheet(self.fonts)
+        self.assertIn("QLineEdit#commandInput", sheet)
+        self.assertIn("QPushButton#dialogConfirm", sheet)
+        self.assertIn("QListWidget#commandList::item:selected", sheet)
+        self.assertIn("QScrollBar:horizontal", sheet)
 
 
 if __name__ == "__main__":

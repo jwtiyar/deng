@@ -393,10 +393,67 @@ QLineEdit#commandSearch {{
     selection-background-color: {SELECTION_BG};
     selection-color: {FG_BRIGHT};
 }}
+QLineEdit#commandInput {{
+    background-color: {BG};
+    color: {FG};
+    border: 1px solid {BORDER};
+    border-radius: 9px;
+    padding: 10px 12px;
+    font-family: "{mono}", monospace;
+    font-size: 12px;
+    selection-background-color: {SELECTION_BG};
+    selection-color: {FG_BRIGHT};
+}}
+QLineEdit#commandInput:focus {{
+    border-color: {ACCENT};
+}}
+QLineEdit#commandInput:disabled {{
+    color: {MUTED};
+}}
 QListWidget#commandList {{
     background: transparent;
     border: none;
     outline: none;
+}}
+QListWidget#commandList::item {{
+    background: transparent;
+    border: none;
+    padding: 4px 6px;
+}}
+QListWidget#commandList::item:hover {{
+    background: {POPOVER_HOVER};
+    border-radius: 8px;
+}}
+QListWidget#commandList::item:selected {{
+    background: {SELECTION_BG};
+    border-radius: 8px;
+    color: {FG_BRIGHT};
+}}
+QScrollArea {{
+    background: transparent;
+    border: none;
+}}
+QScrollArea > QWidget > QWidget {{
+    background: transparent;
+}}
+QScrollBar:horizontal {{
+    background: transparent;
+    height: 8px;
+    margin: 0 4px;
+}}
+QScrollBar::handle:horizontal {{
+    background: {BORDER};
+    border-radius: 4px;
+    min-width: 24px;
+}}
+QScrollBar::handle:horizontal:hover {{
+    background: {SWITCH_BORDER};
+}}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
+    width: 0;
+}}
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
+    background: transparent;
 }}
 QPushButton#dialogCancel {{
     background-color: {POPOVER};
@@ -427,6 +484,25 @@ QPushButton#dialogDanger:hover {{
 }}
 QPushButton#dialogDanger:focus {{
     border-color: {ACCENT};
+}}
+QPushButton#dialogConfirm {{
+    background-color: {ACCENT};
+    color: #1e1b16;
+    border: none;
+    border-radius: 8px;
+    padding: 9px 20px;
+    font-size: 12px;
+    font-weight: 600;
+    min-height: 20px;
+}}
+QPushButton#dialogConfirm:hover {{
+    background-color: {ACCENT_HOVER};
+}}
+QPushButton#dialogConfirm:pressed {{
+    background-color: {ACCENT_PRESSED};
+}}
+QPushButton#dialogConfirm:focus {{
+    border: 1px solid {FG_BRIGHT};
 }}
 QScrollBar:vertical {{
     background: transparent;
