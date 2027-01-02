@@ -408,8 +408,11 @@ class ModelsDialogLayoutTests(unittest.TestCase):
         # areas the content minimum can exceed the clamp, so the last row may
         # lose a few pixels - but the buttons must stay substantially visible.
         close_top = dialog.btn_close.geometry().top()
+        close_geo = dialog.btn_close.geometry()
         self.assertGreater(dialog.height() - close_top, 16)
-        self.assertLess(dialog.btn_close.geometry().top(), dialog.height())
+        self.assertLess(close_geo.top(), dialog.height())
+        self.assertGreaterEqual(close_geo.left(), 0)
+        self.assertLessEqual(close_geo.right(), dialog.width())
 
     def _current_row_visible(self, dialog) -> bool:
         scroll = dialog.findChild(QScrollArea)
@@ -437,7 +440,7 @@ class ModelsDialogLayoutTests(unittest.TestCase):
             )
         self.active = self.entries[-1].path  # the ACTIVE model sits at the very bottom
         dialog = self._dialog()
-        dialog.resize(QtCore.QSize(620, 440))
+        dialog.resize(QtCore.QSize(620, 620))
         dialog.show()
         self.assertTrue(
             _pump_until(self.app, lambda: self._current_row_visible(dialog)),
@@ -461,11 +464,33 @@ class ModelsDialogLayoutTests(unittest.TestCase):
             _pump_until(self.app, lambda: self._current_row_visible(dialog)),
             "active model at the bottom must stay visible after refresh",
         )
-        # Shrinking the dialog must keep the selected row visible too.
-        dialog.resize(QtCore.QSize(620, 360))
+        # Shrinking the dialog from taller than minimum must keep the selected row visible.
+        before_vp = scroll.viewport().height()
+        dialog.resize(QtCore.QSize(620, 440))
+        self.assertTrue(
+            _pump_until(self.app, lambda: scroll.viewport().height() < before_vp),
+            "viewport should actually shrink when resizing from 620 to 440",
+        )
         self.assertTrue(
             _pump_until(self.app, lambda: self._current_row_visible(dialog)),
             "selected model must stay visible after shrinking the dialog",
+        )
+        # Resizing while the selection is scrolled offscreen must preserve scroll position.
+        bar = scroll.verticalScrollBar()
+        bar.setValue(0)
+        self.app.processEvents()
+        self.assertFalse(self._current_row_visible(dialog))
+        dialog.resize(QtCore.QSize(650, 440))
+        _pump_until(self.app, lambda: False, timeout=0.1)
+        self.assertEqual(bar.value(), 0, "width-only resize must not jump back to offscreen selection")
+        # Shrinking the list resets height boost and removes excess whitespace.
+        big_height = dialog.model_list.height()
+        self.entries[:] = self.entries[:2]
+        self.active = self.entries[0].path
+        dialog._refresh_list()
+        self.assertTrue(
+            _pump_until(self.app, lambda: dialog.model_list.height() < big_height // 2),
+            "list height should shrink substantially when most models are removed",
         )
 
     def test_settings_input_renders_dark(self):

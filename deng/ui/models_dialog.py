@@ -6,6 +6,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QDialog,
     QFileDialog,
@@ -94,6 +95,7 @@ class ModelsDialog(QDialog):
         self._downloads: dict[str, QThread] = {}
         self._download_buttons: dict[str, QPushButton] = {}
         self._list_height_boost = 0
+        self._keep_selection_visible = True
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 18)
@@ -117,6 +119,7 @@ class ModelsDialog(QDialog):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._scroll = scroll
+        self._scroll.verticalScrollBar().valueChanged.connect(self._track_selection_visibility)
         content = QWidget()
         content_layout = QVBoxLayout(content)
         content_layout.setContentsMargins(0, 0, 0, 0)
@@ -125,6 +128,7 @@ class ModelsDialog(QDialog):
         self.model_list = QListWidget()
         self.model_list.setObjectName("commandList")
         self.model_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.model_list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.model_list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.model_list.setSpacing(2)
         self.model_list.currentItemChanged.connect(self._sync_buttons)
@@ -210,6 +214,8 @@ class ModelsDialog(QDialog):
 
     def set_entries(self, entries: list[ModelEntry], active_path: Path | None) -> None:
         self._active_path = active_path.resolve() if active_path is not None else None
+        self._list_height_boost = 0
+        self._keep_selection_visible = True
         self.model_list.clear()
         selected_row = 0
         for idx, entry in enumerate(entries):
@@ -235,20 +241,22 @@ class ModelsDialog(QDialog):
         QTimer.singleShot(0, self._reveal_selection)
         self._refresh_download_buttons()
 
-    def _reveal_selection(self, _pass: int = 0) -> None:
-        """After the layout settles: refit the list height, then show the selected row."""
+    def _reveal_selection(self, _pass: int = 0, *, reveal: bool = True) -> None:
+        """After the layout settles: refit the list height, optionally revealing selection."""
         before = self.model_list.height()
         self._sync_list_height()
-        self._scroll_selection_into_view(self.model_list.currentItem())
+        if reveal:
+            self._scroll_selection_into_view(self.model_list.currentItem())
         if self.model_list.height() != before and _pass < 3:
             # The height moved again; give the layout another pass, bounded.
-            QTimer.singleShot(0, lambda: self._reveal_selection(_pass + 1))
+            QTimer.singleShot(0, lambda: self._reveal_selection(_pass + 1, reveal=reveal))
 
     def _sync_list_height(self) -> None:
         """Fit the list to its content so only the dialog's outer scroll bar scrolls."""
         model = self.model_list.model()
         rows = model.rowCount() if model is not None else 0
         if rows == 0:
+            self._list_height_boost = 0
             self.model_list.setFixedHeight(64)
             return
         total = 0
@@ -258,15 +266,28 @@ class ModelsDialog(QDialog):
         total += 2 * self.model_list.frameWidth()
         # Qt's laid-out content runs a little taller than the per-item size hints
         # (spacing and margin rounding scale with row count), so pad per row and
-        # absorb any range the list's own scroll bar already reports.
+        # absorb any pixel overflow the list's scroll bar reports (ScrollPerPixel).
         total += 2 * rows + 4
-        # Absorb any measured overflow permanently (monotonic boost): adding the
-        # current scroll maximum only for one pass would let the height
-        # oscillate between compensated and uncompensated on the next pass.
+        # Monotonic within a single list population to avoid height oscillation;
+        # reset in set_entries() whenever the list contents change.
         self._list_height_boost = max(
             self._list_height_boost, self.model_list.verticalScrollBar().maximum()
         )
         self.model_list.setFixedHeight(total + self._list_height_boost)
+
+    def _is_selection_visible(self) -> bool:
+        current = self.model_list.currentItem()
+        if current is None or getattr(self, "_scroll", None) is None:
+            return False
+        rect = self.model_list.visualItemRect(current)
+        top = self.model_list.viewport().mapTo(self._scroll.widget(), rect.topLeft()).y()
+        bottom = top + rect.height()
+        bar = self._scroll.verticalScrollBar()
+        view_height = self._scroll.viewport().height()
+        return bottom <= bar.value() + view_height + 1 and top >= bar.value() - 1
+
+    def _track_selection_visibility(self, _value: int = 0) -> None:
+        self._keep_selection_visible = self._is_selection_visible()
 
     def _scroll_selection_into_view(self, current: QListWidgetItem | None) -> None:
         """Keep the selected row inside the outer scroll area on keyboard navigation."""
@@ -281,6 +302,7 @@ class ModelsDialog(QDialog):
             bar.setValue(max(0, top))
         elif bottom > bar.value() + view_height:
             bar.setValue(bottom - view_height)
+        self._keep_selection_visible = True
 
     def showEvent(self, event) -> None:  # noqa: D102 - clamp to the screen so nothing is cut off
         super().showEvent(event)
@@ -343,10 +365,11 @@ class ModelsDialog(QDialog):
         self._refresh_list()
         self._refresh_download_buttons()
 
-    def resizeEvent(self, event) -> None:  # noqa: D102 - keep the selection visible while resizing
+    def resizeEvent(self, event) -> None:  # noqa: D102 - keep visible selection in view while resizing
         super().resizeEvent(event)
         if self.isVisible():
-            QTimer.singleShot(0, self._reveal_selection)
+            reveal = self._keep_selection_visible
+            QTimer.singleShot(0, lambda r=reveal: self._reveal_selection(reveal=r))
 
     def _allow_close(self) -> bool:
         if not self._downloads:
