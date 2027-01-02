@@ -12,14 +12,19 @@ import numpy as np
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6 import QtCore
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import QApplication
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QScrollArea
 
 from deng.core import DengCore
+from deng.model_store import ModelEntry
 from deng.samples import SampleExporter
 from deng.ui.controller import DengController
 from deng.ui.dialogs import ClearConfirmDialog, CommandEntry, CommandPaletteDialog
+from deng.ui.models_dialog import ModelsDialog
+from deng.ui.settings_dialog import SettingsDialog
 from deng.ui.theme import build_stylesheet, load_fonts
 from deng.ui.window import DengWindow
 
@@ -295,6 +300,388 @@ class NativeUITests(unittest.TestCase):
         grid_bottom = grid_wrap.geometry().bottom() + 1
         hw_top = self.window.hotwords_switch.mapTo(rail, self.window.hotwords_switch.rect().topLeft()).y()
         self.assertGreaterEqual(hw_top, grid_bottom)
+
+
+class ModelsDialogLayoutTests(unittest.TestCase):
+    """Regression tests for the models-dialog overflow and native list painting."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = _get_app()
+        cls.fonts = load_fonts()
+        cls.app.setStyleSheet(build_stylesheet(cls.fonts))
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / "models"
+        self.root.mkdir()
+        self.entries = []
+        for name in ("ku", "ckb-short", "ku-blend-0.85"):
+            path = self.root / f"{name}.tzf"
+            path.write_bytes(b"x")
+            self.entries.append(
+                ModelEntry(
+                    name=name,
+                    format="tinyasr",
+                    path=path,
+                    size_bytes=39_000_000,
+                    managed=False,
+                )
+            )
+        self.active = self.entries[0].path
+
+    def _dialog(self) -> ModelsDialog:
+        dialog = ModelsDialog(
+            entries=self.entries,
+            active_path=self.active,
+            fonts=self.fonts,
+            models_dir=self.root,
+            on_import_ct2_dir=lambda p: self.entries[0],
+            on_import_ct2_zip=lambda p: self.entries[0],
+            on_import_gguf=lambda p: self.entries[0],
+            on_use=lambda e: None,
+            on_delete=lambda e: None,
+            on_refresh=lambda: (self.entries, self.active),
+        )
+        self.addCleanup(dialog.close)
+        return dialog
+
+    def test_scroll_wraps_rows_and_keeps_actions_fixed(self):
+        dialog = self._dialog()
+        scroll = dialog.findChild(QScrollArea)
+        self.assertIsNotNone(scroll)
+        self.assertTrue(scroll.widgetResizable())
+        self.assertTrue(scroll.widget().isAncestorOf(dialog.model_list))
+        self.assertFalse(scroll.widget().isAncestorOf(dialog.btn_close))
+        self.assertFalse(scroll.widget().isAncestorOf(dialog.btn_gguf))
+        self.assertFalse(scroll.widget().isAncestorOf(dialog.status_label))
+
+    def test_list_height_fits_content(self):
+        dialog = self._dialog()
+        dialog.show()
+        self.app.processEvents()
+        total = sum(
+            dialog.model_list.visualItemRect(dialog.model_list.item(i)).height()
+            for i in range(dialog.model_list.count())
+        )
+        self.assertGreaterEqual(dialog.model_list.height(), total)
+        self.assertEqual(dialog.model_list.horizontalScrollBarPolicy(), Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.assertEqual(dialog.model_list.verticalScrollBar().maximum(), 0)
+        last = dialog.model_list.visualItemRect(dialog.model_list.item(dialog.model_list.count() - 1))
+        self.assertLessEqual(last.bottom(), dialog.model_list.height())
+
+    def test_dialog_never_exceeds_screen(self):
+        dialog = self._dialog()
+        dialog.show()
+        self.app.processEvents()
+        screen = dialog.screen() or QApplication.primaryScreen()
+        avail = screen.availableGeometry()
+        self.assertLessEqual(dialog.maximumHeight(), avail.height() - 24)
+        self.assertLessEqual(dialog.height(), avail.height())
+        self.assertLessEqual(dialog.maximumWidth(), 680)
+
+    def test_dialog_fits_tiny_work_area(self):
+        dialog = self._dialog()
+        tiny = SimpleNamespace(availableGeometry=lambda: QtCore.QRect(0, 0, 600, 400))
+        with mock.patch.object(dialog, "screen", return_value=tiny):
+            dialog.show()
+            self.app.processEvents()
+        self.assertLessEqual(dialog.maximumWidth(), 576)
+        self.assertLessEqual(dialog.maximumHeight(), 376)
+        self.assertLessEqual(dialog.minimumWidth(), dialog.maximumWidth())
+        self.assertLessEqual(dialog.minimumHeight(), dialog.maximumHeight())
+        self.assertLessEqual(dialog.height(), 376)
+        self.assertLessEqual(dialog.width(), 576)
+
+    def test_dialog_fits_work_area_below_minimum(self):
+        dialog = self._dialog()
+        tiny = SimpleNamespace(availableGeometry=lambda: QtCore.QRect(0, 0, 300, 220))
+        with mock.patch.object(dialog, "screen", return_value=tiny):
+            dialog.show()
+            self.app.processEvents()
+        self.assertLessEqual(dialog.width(), 276)
+        self.assertLessEqual(dialog.height(), 196)
+        self.assertLessEqual(dialog.maximumWidth(), 276)
+        self.assertLessEqual(dialog.maximumHeight(), 196)
+        # Fixed controls stay reachable even at this size: at degenerate work
+        # areas the content minimum can exceed the clamp, so the last row may
+        # lose a few pixels - but the buttons must stay substantially visible.
+        close_top = dialog.btn_close.geometry().top()
+        close_geo = dialog.btn_close.geometry()
+        self.assertGreater(dialog.height() - close_top, 16)
+        self.assertLess(close_geo.top(), dialog.height())
+        self.assertGreaterEqual(close_geo.left(), 0)
+        self.assertLessEqual(close_geo.right(), dialog.width())
+
+    def _current_row_visible(self, dialog) -> bool:
+        scroll = dialog.findChild(QScrollArea)
+        item = dialog.model_list.currentItem()
+        if item is None:
+            return False
+        rect = dialog.model_list.visualItemRect(item)
+        top = dialog.model_list.viewport().mapTo(scroll.widget(), rect.topLeft()).y()
+        bottom = top + rect.height()
+        bar = scroll.verticalScrollBar()
+        return bottom <= bar.value() + scroll.viewport().height() + 1 and top >= bar.value() - 1
+
+    def test_active_model_revealed_on_open_and_refresh(self):
+        for i in range(17):
+            path = self.root / f"extra-{i}.tzf"
+            path.write_bytes(b"x")
+            self.entries.append(
+                ModelEntry(
+                    name=f"extra-{i}",
+                    format="tinyasr",
+                    path=path,
+                    size_bytes=39_000_000,
+                    managed=False,
+                )
+            )
+        self.active = self.entries[-1].path  # the ACTIVE model sits at the very bottom
+        dialog = self._dialog()
+        dialog.resize(QtCore.QSize(620, 620))
+        dialog.show()
+        self.assertTrue(
+            _pump_until(self.app, lambda: self._current_row_visible(dialog)),
+            "active model at the bottom must be visible after opening",
+        )
+        current = dialog.model_list.currentItem()
+        self.assertIsNotNone(current)
+        self.assertIn("ACTIVE", current.text())
+        self.assertIn(self.entries[-1].name, current.text())
+        # Height calculation converges: pumping more events must not move it.
+        height = dialog.model_list.height()
+        _pump_until(self.app, lambda: False, timeout=0.2)
+        self.assertEqual(dialog.model_list.height(), height)
+        self.assertEqual(dialog.model_list.verticalScrollBar().maximum(), 0)
+        # Scroll away, then refresh: the selection must come back into view.
+        scroll = dialog.findChild(QScrollArea)
+        scroll.verticalScrollBar().setValue(0)
+        self.assertFalse(self._current_row_visible(dialog))
+        dialog._refresh_list()
+        self.assertTrue(
+            _pump_until(self.app, lambda: self._current_row_visible(dialog)),
+            "active model at the bottom must stay visible after refresh",
+        )
+        # Shrinking the dialog from taller than minimum must keep the selected row visible.
+        before_vp = scroll.viewport().height()
+        dialog.resize(QtCore.QSize(620, 440))
+        self.assertTrue(
+            _pump_until(self.app, lambda: scroll.viewport().height() < before_vp),
+            "viewport should actually shrink when resizing from 620 to 440",
+        )
+        self.assertTrue(
+            _pump_until(self.app, lambda: self._current_row_visible(dialog)),
+            "selected model must stay visible after shrinking the dialog",
+        )
+        # Resizing while the selection is scrolled offscreen must preserve scroll position.
+        bar = scroll.verticalScrollBar()
+        bar.setValue(0)
+        self.app.processEvents()
+        self.assertFalse(self._current_row_visible(dialog))
+        dialog.resize(QtCore.QSize(650, 440))
+        _pump_until(self.app, lambda: False, timeout=0.1)
+        self.assertEqual(bar.value(), 0, "width-only resize must not jump back to offscreen selection")
+        # Shrinking the list resets height boost and removes excess whitespace.
+        big_height = dialog.model_list.height()
+        self.entries[:] = self.entries[:2]
+        self.active = self.entries[0].path
+        dialog._refresh_list()
+        self.assertTrue(
+            _pump_until(self.app, lambda: dialog.model_list.height() < big_height // 2),
+            "list height should shrink substantially when most models are removed",
+        )
+
+    def test_settings_input_renders_dark(self):
+        sheet = build_stylesheet(self.fonts)
+        self.assertIn("QLineEdit#commandInput", sheet)
+        dialog = SettingsDialog(
+            current_sample_dir=self.root,
+            default_sample_dir=self.root,
+            fonts=self.fonts,
+            on_save_sample_dir=lambda p: None,
+            on_reset_sample_dir=lambda: None,
+        )
+        self.addCleanup(dialog.close)
+        dialog.show()
+        self.app.processEvents()
+        image = dialog.sample_dir_input.grab().toImage()
+        # Sample the horizontal padding (inside the border, clear of text and
+        # caret) on both sides; the center pixel can land on a glyph.
+        for x in (5, image.width() - 6):
+            px = image.pixelColor(x, image.height() // 2)
+            self.assertLess(
+                px.red(), 80, f"settings path input should render dark at x={x}, not native white"
+            )
+
+    def test_keyboard_selection_scrolls_into_view(self):
+        for i in range(17):
+            path = self.root / f"extra-{i}.tzf"
+            path.write_bytes(b"x")
+            self.entries.append(
+                ModelEntry(
+                    name=f"extra-{i}",
+                    format="tinyasr",
+                    path=path,
+                    size_bytes=39_000_000,
+                    managed=False,
+                )
+            )
+        dialog = self._dialog()
+        dialog.resize(QtCore.QSize(620, 440))
+        dialog.show()
+        self.app.processEvents()
+        scroll = dialog.findChild(QScrollArea)
+        bar = scroll.verticalScrollBar()
+        self.assertGreater(bar.maximum(), 0)
+        dialog.model_list.setFocus()
+        self.app.processEvents()
+        QTest.keyClick(dialog.model_list, Qt.Key.Key_End)
+        self.app.processEvents()
+        item = dialog.model_list.currentItem()
+        self.assertIsNotNone(item)
+        rect = dialog.model_list.visualItemRect(item)
+        top = dialog.model_list.viewport().mapTo(scroll.widget(), rect.topLeft()).y()
+        bottom = top + rect.height()
+        self.assertGreater(bar.value(), 0)
+        self.assertLessEqual(bottom, bar.value() + scroll.viewport().height() + 1)
+
+    def test_short_to_long_refresh_has_no_excess_whitespace(self):
+        def _extra_entries(total: int) -> list[ModelEntry]:
+            entries = list(self.entries[:2])
+            for i in range(total - len(entries)):
+                path = self.root / f"grow-{i}.tzf"
+                path.write_bytes(b"x")
+                entries.append(
+                    ModelEntry(
+                        name=f"grow-{i}",
+                        format="tinyasr",
+                        path=path,
+                        size_bytes=39_000_000,
+                        managed=False,
+                    )
+                )
+            return entries
+
+        self.entries[:] = self.entries[:2]
+        self.active = self.entries[0].path
+        dialog = self._dialog()
+        dialog.resize(QtCore.QSize(620, 440))
+        dialog.show()
+        _pump_until(self.app, lambda: False, timeout=0.05)
+
+        self.entries[:] = _extra_entries(20)
+        dialog._refresh_list()
+        _pump_until(self.app, lambda: False, timeout=0.1)
+        last = dialog.model_list.visualItemRect(dialog.model_list.item(dialog.model_list.count() - 1))
+        self.assertEqual(dialog.model_list.verticalScrollBar().maximum(), 0)
+        self.assertLessEqual(dialog.model_list.height() - last.bottom(), 64)
+
+        fresh = self._dialog()
+        fresh.resize(QtCore.QSize(620, 440))
+        fresh.show()
+        _pump_until(self.app, lambda: False, timeout=0.1)
+        fresh_last = fresh.model_list.visualItemRect(fresh.model_list.item(fresh.model_list.count() - 1))
+        self.assertEqual(fresh.model_list.verticalScrollBar().maximum(), 0)
+        self.assertLessEqual(fresh.model_list.height() - fresh_last.bottom(), 64)
+
+    def test_page_down_and_page_up_step_by_outer_viewport(self):
+        for i in range(17):
+            path = self.root / f"page-{i}.tzf"
+            path.write_bytes(b"x")
+            self.entries.append(
+                ModelEntry(
+                    name=f"page-{i}",
+                    format="tinyasr",
+                    path=path,
+                    size_bytes=39_000_000,
+                    managed=False,
+                )
+            )
+        dialog = self._dialog()
+        dialog.resize(QtCore.QSize(620, 440))
+        dialog.show()
+        _pump_until(self.app, lambda: False, timeout=0.05)
+        dialog.model_list.setFocus()
+        dialog.model_list.setCurrentRow(0)
+        self.app.processEvents()
+
+        QTest.keyClick(dialog.model_list, Qt.Key.Key_PageDown)
+        self.app.processEvents()
+        row1 = dialog.model_list.currentRow()
+        self.assertTrue(self._current_row_visible(dialog))
+
+        QTest.keyClick(dialog.model_list, Qt.Key.Key_PageDown)
+        self.app.processEvents()
+        row2 = dialog.model_list.currentRow()
+        self.assertTrue(self._current_row_visible(dialog))
+
+        QTest.keyClick(dialog.model_list, Qt.Key.Key_PageUp)
+        self.app.processEvents()
+        row3 = dialog.model_list.currentRow()
+        self.assertTrue(self._current_row_visible(dialog))
+
+        self.assertGreater(row1, 0)
+        self.assertGreater(row2, row1)
+        self.assertLess(row2, 19)
+        self.assertLess(row3, row2)
+
+    def test_grow_then_shrink_at_scroll_zero_keeps_newly_visible_selection(self):
+        for i in range(17):
+            path = self.root / f"gs-{i}.tzf"
+            path.write_bytes(b"x")
+            self.entries.append(
+                ModelEntry(
+                    name=f"gs-{i}",
+                    format="tinyasr",
+                    path=path,
+                    size_bytes=39_000_000,
+                    managed=False,
+                )
+            )
+        dialog = self._dialog()
+        dialog.resize(QtCore.QSize(620, 440))
+        dialog.show()
+        _pump_until(self.app, lambda: False, timeout=0.05)
+        scroll = dialog.findChild(QScrollArea)
+        bar = scroll.verticalScrollBar()
+        bar.setValue(0)
+        self.app.processEvents()
+
+        hidden_row = None
+        for i in range(dialog.model_list.count()):
+            dialog.model_list.setCurrentRow(i)
+            bar.setValue(0)
+            self.app.processEvents()
+            if not self._current_row_visible(dialog):
+                hidden_row = i
+                break
+        self.assertIsNotNone(hidden_row)
+        dialog.model_list.setCurrentRow(hidden_row)
+        bar.setValue(0)
+        self.app.processEvents()
+        self.assertFalse(self._current_row_visible(dialog))
+
+        dialog.resize(QtCore.QSize(620, 700))
+        self.assertTrue(
+            _pump_until(self.app, lambda: self._current_row_visible(dialog)),
+            "row should become visible when dialog grows taller at scroll 0",
+        )
+
+        dialog.resize(QtCore.QSize(620, 440))
+        _pump_until(self.app, lambda: False, timeout=0.1)
+        self.assertTrue(
+            self._current_row_visible(dialog),
+            "selection revealed by growing at scroll 0 must stay visible after shrinking",
+        )
+
+    def test_theme_styles_inputs_and_list_items(self):
+        sheet = build_stylesheet(self.fonts)
+        self.assertIn("QLineEdit#commandInput", sheet)
+        self.assertIn("QPushButton#dialogConfirm", sheet)
+        self.assertIn("QListWidget#commandList::item:selected", sheet)
+        self.assertIn("QScrollBar:horizontal", sheet)
 
 
 if __name__ == "__main__":

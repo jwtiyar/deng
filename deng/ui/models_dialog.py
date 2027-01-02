@@ -4,16 +4,20 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
     QDialog,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -76,6 +80,7 @@ class ModelsDialog(QDialog):
         self.setObjectName("modalDialog")
         self.setWindowTitle("Models")
         self.setMinimumSize(620, 440)
+        self.setMaximumWidth(680)
         self._fonts = fonts
         self._active_path = active_path.resolve() if active_path is not None else None
         self._models_dir = Path(models_dir)
@@ -89,6 +94,8 @@ class ModelsDialog(QDialog):
         self._on_download = on_download
         self._downloads: dict[str, QThread] = {}
         self._download_buttons: dict[str, QPushButton] = {}
+        self._list_height_boost = 0
+        self._keep_selection_visible = True
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 18)
@@ -107,15 +114,32 @@ class ModelsDialog(QDialog):
         hint.setWordWrap(True)
         layout.addWidget(hint)
 
+        scroll = QScrollArea()
+        scroll.setObjectName("dialogScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll = scroll
+        self._scroll.verticalScrollBar().valueChanged.connect(self._track_selection_visibility)
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(12)
+
         self.model_list = QListWidget()
         self.model_list.setObjectName("commandList")
+        self.model_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.model_list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.model_list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self.model_list.setSpacing(2)
         self.model_list.currentItemChanged.connect(self._sync_buttons)
+        self.model_list.currentItemChanged.connect(self._scroll_selection_into_view)
         self.model_list.itemDoubleClicked.connect(lambda _item: self._use_selected())
-        layout.addWidget(self.model_list, 1)
+        self.model_list.installEventFilter(self)
+        content_layout.addWidget(self.model_list)
 
         download_header = QLabel("Available to Download")
         download_header.setObjectName("dialogBody")
-        layout.addWidget(download_header)
+        content_layout.addWidget(download_header)
 
         for preset in MODEL_CATALOG:
             preset_box = QWidget()
@@ -142,7 +166,10 @@ class ModelsDialog(QDialog):
             desc_label.setWordWrap(True)
             preset_layout.addWidget(desc_label)
 
-            layout.addWidget(preset_box)
+            content_layout.addWidget(preset_box)
+
+        scroll.setWidget(content)
+        layout.addWidget(scroll, 1)
 
         self.status_label = QLabel("")
         self.status_label.setObjectName("dialogBody")
@@ -188,6 +215,8 @@ class ModelsDialog(QDialog):
 
     def set_entries(self, entries: list[ModelEntry], active_path: Path | None) -> None:
         self._active_path = active_path.resolve() if active_path is not None else None
+        self._list_height_boost = 0
+        self._keep_selection_visible = True
         self.model_list.clear()
         selected_row = 0
         for idx, entry in enumerate(entries):
@@ -204,10 +233,148 @@ class ModelsDialog(QDialog):
             self.model_list.addItem(item)
             if is_active:
                 selected_row = idx
+        self._sync_list_height()
         if entries:
             self.model_list.setCurrentRow(selected_row)
         self._sync_buttons()
+        # The setCurrentRow above may have requested a scroll while the list
+        # still had its pre-layout height; revisit after the layout settles.
+        QTimer.singleShot(0, self._reveal_selection)
         self._refresh_download_buttons()
+
+    def _reveal_selection(self, _pass: int = 0, *, reveal: bool = True) -> None:
+        """After the layout settles: refit the list height, optionally revealing selection."""
+        before = self.model_list.height()
+        self._sync_list_height()
+        if reveal:
+            self._scroll_selection_into_view(self.model_list.currentItem())
+        else:
+            self._keep_selection_visible = self._is_selection_visible()
+        if self.model_list.height() != before and _pass < 3:
+            # The height moved again; give the layout another pass, bounded.
+            QTimer.singleShot(0, lambda: self._reveal_selection(_pass + 1, reveal=reveal))
+
+    def _sync_list_height(self) -> None:
+        """Fit the list to its content so only the dialog's outer scroll bar scrolls."""
+        model = self.model_list.model()
+        rows = model.rowCount() if model is not None else 0
+        if rows == 0:
+            self._list_height_boost = 0
+            self.model_list.setFixedHeight(64)
+            return
+        total = 0
+        for row in range(rows):
+            total += self.model_list.sizeHintForIndex(model.index(row, 0)).height()
+        total += self.model_list.spacing() * (rows - 1)
+        total += 2 * self.model_list.frameWidth()
+        # Qt's laid-out content runs a little taller than the per-item size hints
+        # (spacing and margin rounding scale with row count), so pad per row and
+        # absorb any pixel overflow the list's scroll bar reports (ScrollPerPixel).
+        total += 2 * rows + 4
+        # Monotonic within a single list population to avoid height oscillation;
+        # reset in set_entries() whenever the list contents change.
+        target = total + self._list_height_boost
+        self.model_list.setFixedHeight(target)
+        if not self.model_list.isVisible():
+            return
+        self.model_list.updateGeometries()
+        if self.model_list.viewport().height() < self.model_list.contentsRect().height():
+            return
+        overflow = self.model_list.verticalScrollBar().maximum()
+        if overflow > 0:
+            self._list_height_boost += overflow
+            self.model_list.setFixedHeight(total + self._list_height_boost)
+            self.model_list.updateGeometries()
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if (
+            watched is self.model_list
+            and event.type() == QEvent.Type.KeyPress
+            and event.key() in (Qt.Key.Key_PageDown, Qt.Key.Key_PageUp)
+            and (event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier)
+            == Qt.KeyboardModifier.NoModifier
+        ):
+            self._page_step(1 if event.key() == Qt.Key.Key_PageDown else -1)
+            return True
+        return super().eventFilter(watched, event)
+
+    def _page_step(self, direction: int) -> None:
+        count = self.model_list.count()
+        if count == 0:
+            return
+        page_h = max(1, self._scroll.viewport().height())
+        row = self.model_list.currentRow()
+        if row < 0:
+            row = 0
+        cur_rect = self.model_list.visualItemRect(self.model_list.item(row))
+        target = row
+        if direction > 0:
+            for i in range(row + 1, count):
+                if self.model_list.visualItemRect(self.model_list.item(i)).bottom() <= cur_rect.top() + page_h:
+                    target = i
+                else:
+                    break
+            if target == row:
+                target = min(count - 1, row + 1)
+        else:
+            for i in range(row - 1, -1, -1):
+                if self.model_list.visualItemRect(self.model_list.item(i)).top() >= cur_rect.bottom() - page_h:
+                    target = i
+                else:
+                    break
+            if target == row:
+                target = max(0, row - 1)
+        self.model_list.setCurrentRow(target)
+        self._scroll_selection_into_view(self.model_list.currentItem())
+
+    def _is_selection_visible(self) -> bool:
+        current = self.model_list.currentItem()
+        if current is None or getattr(self, "_scroll", None) is None:
+            return False
+        rect = self.model_list.visualItemRect(current)
+        top = self.model_list.viewport().mapTo(self._scroll.widget(), rect.topLeft()).y()
+        bottom = top + rect.height()
+        bar = self._scroll.verticalScrollBar()
+        view_height = self._scroll.viewport().height()
+        return bottom <= bar.value() + view_height + 1 and top >= bar.value() - 1
+
+    def _track_selection_visibility(self, _value: int = 0) -> None:
+        self._keep_selection_visible = self._is_selection_visible()
+
+    def _scroll_selection_into_view(self, current: QListWidgetItem | None) -> None:
+        """Keep the selected row inside the outer scroll area on keyboard navigation."""
+        if current is None or getattr(self, "_scroll", None) is None:
+            return
+        rect = self.model_list.visualItemRect(current)
+        top = self.model_list.viewport().mapTo(self._scroll.widget(), rect.topLeft()).y()
+        bottom = top + rect.height()
+        bar = self._scroll.verticalScrollBar()
+        view_height = self._scroll.viewport().height()
+        if top < bar.value():
+            bar.setValue(max(0, top))
+        elif bottom > bar.value() + view_height:
+            bar.setValue(bottom - view_height)
+        self._keep_selection_visible = True
+
+    def showEvent(self, event) -> None:  # noqa: D102 - clamp to the screen so nothing is cut off
+        super().showEvent(event)
+        self._sync_list_height()
+        # After the layout pass settles: absorb any engine-level content slack
+        # and reveal the selected row (its earlier scroll request may have
+        # been clamped by a stale scroll range).
+        QTimer.singleShot(0, self._reveal_selection)
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        max_w = min(680, avail.width() - 24)
+        max_h = avail.height() - 24
+        # Shrink the minimum alongside the maximum: a minimum above the maximum
+        # would push the effective maximum back up and clip the dialog again.
+        self.setMinimumSize(min(620, max_w), min(440, max_h))
+        self.setMaximumSize(max_w, max_h)
+        if self.width() > max_w or self.height() > max_h:
+            self.resize(min(self.width(), max_w), min(self.height(), max_h))
 
     def _refresh_download_buttons(self) -> None:
         busy = bool(self._downloads)
@@ -249,6 +416,12 @@ class ModelsDialog(QDialog):
             self._set_status("Download complete. Pick a model and press Use Selected.")
         self._refresh_list()
         self._refresh_download_buttons()
+
+    def resizeEvent(self, event) -> None:  # noqa: D102 - keep visible selection in view while resizing
+        super().resizeEvent(event)
+        if self.isVisible():
+            reveal = self._keep_selection_visible
+            QTimer.singleShot(0, lambda r=reveal: self._reveal_selection(reveal=r))
 
     def _allow_close(self) -> bool:
         if not self._downloads:
