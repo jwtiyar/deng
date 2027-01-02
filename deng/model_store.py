@@ -175,6 +175,7 @@ def _safe_zip_member(member: zipfile.ZipInfo, root: Path) -> Path:
 
 
 MAX_ZIP_EXTRACT_BYTES = 2 * (1 << 30)  # 2 GiB total uncompressed limit
+MAX_ZIP_MEMBERS = 1024  # prevent inode exhaustion from many empty entries
 
 
 def safe_extract_zip(
@@ -184,13 +185,19 @@ def safe_extract_zip(
     should_cancel=None,
     cancel_exc=None,
     max_bytes: int = MAX_ZIP_EXTRACT_BYTES,
+    max_members: int = MAX_ZIP_MEMBERS,
 ) -> None:
     """Extract a ZIP archive safely, blocking traversal, symlinks, and bombs."""
     dest_resolved = Path(dest_dir).resolve()
     total_written = 0
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
-            for member in zf.infolist():
+            members = zf.infolist()
+            if len(members) > max_members:
+                raise ModelStoreError(
+                    f"ZIP archive has too many entries ({len(members)} > {max_members})."
+                )
+            for member in members:
                 if should_cancel is not None and should_cancel():
                     if cancel_exc is not None:
                         raise cancel_exc()

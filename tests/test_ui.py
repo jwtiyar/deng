@@ -995,7 +995,7 @@ class ProvisionCancelTests(unittest.TestCase):
         return _Resp(chunks)
 
     @mock.patch("deng.provision.validate_tzf_file")
-    @mock.patch("deng.provision.urllib.request.urlopen")
+    @mock.patch("deng.provision._open_url")
     def test_tzf_cancel_before_install_commits_nothing(self, urlopen, validate):
         chunks = [b"TZ" + b"a" * 4096, b"b" * 4096]
         urlopen.return_value = self._fake_response(chunks)
@@ -1015,7 +1015,7 @@ class ProvisionCancelTests(unittest.TestCase):
             # Validation is read-only and runs before the final checkpoint.
             validate.assert_called_once()
 
-    @mock.patch("deng.provision.urllib.request.urlopen")
+    @mock.patch("deng.provision._open_url")
     def test_tzf_cancel_during_transfer_aborts_cleanly(self, urlopen):
         cancel_flag = [False]
 
@@ -1056,7 +1056,7 @@ class ProvisionCancelTests(unittest.TestCase):
             self.assertFalse(dest.exists())
             self.assertEqual(list(dest.parent.iterdir()), [])
 
-    @mock.patch("deng.provision.urllib.request.urlopen")
+    @mock.patch("deng.provision._open_url")
     def test_tzf_stall_with_pending_cancel_reports_cancelled(self, urlopen):
         cancel_flag = [False]
 
@@ -1096,7 +1096,7 @@ class ProvisionCancelTests(unittest.TestCase):
             self.assertFalse(dest.exists())
             self.assertEqual(list(dest.parent.iterdir()), [])
 
-    @mock.patch("deng.provision.urllib.request.urlopen")
+    @mock.patch("deng.provision._open_url")
     def test_tzf_cancel_before_connect_never_opens_connection(self, urlopen):
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "models" / "tinyasr-ku" / "ku.tzf"
@@ -1111,7 +1111,7 @@ class ProvisionCancelTests(unittest.TestCase):
             urlopen.assert_not_called()
             self.assertEqual(list(dest.parent.iterdir()), [])
 
-    @mock.patch("deng.provision.urllib.request.urlopen")
+    @mock.patch("deng.provision._open_url")
     def test_tzf_cancel_during_connect_timeout_reports_cancelled(self, urlopen):
         urlopen.side_effect = TimeoutError("connect timed out")
         # False at the pre-connect check, True once the connect times out.
@@ -1135,7 +1135,7 @@ class ProvisionCancelTests(unittest.TestCase):
                 )
             self.assertEqual(list(dest.parent.iterdir()), [])
 
-    @mock.patch("deng.provision.urllib.request.urlopen")
+    @mock.patch("deng.provision._open_url")
     def test_tzf_trickle_transfer_honors_cancel_between_pieces(self, urlopen):
         cancel_flag = [False]
 
@@ -1170,7 +1170,7 @@ class ProvisionCancelTests(unittest.TestCase):
                     should_cancel=lambda: cancel_flag[0],
                 )
             self.assertEqual(trickle.read1_calls, 1)
-    @mock.patch("deng.provision.urllib.request.urlopen")
+    @mock.patch("deng.provision._open_url")
     def test_tzf_cancel_during_wrapped_connect_timeout_reports_cancelled(self, urlopen):
         import urllib.error
 
@@ -1197,7 +1197,7 @@ class ProvisionCancelTests(unittest.TestCase):
             self.assertEqual(list(dest.parent.iterdir()), [])
 
     @mock.patch("deng.provision.validate_tzf_file")
-    @mock.patch("deng.provision.urllib.request.urlopen")
+    @mock.patch("deng.provision._open_url")
     def test_tzf_split_gzip_signature_still_unpacked(self, urlopen, validate):
         import gzip as gzip_mod
 

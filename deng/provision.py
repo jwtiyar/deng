@@ -255,6 +255,12 @@ def _read_chunk(response, cancelled):
     return chunk
 
 
+def _open_url(url: str, timeout: float):
+    """Open a URL through the HTTPS-only redirect opener."""
+    opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
+    return opener.open(url, timeout=timeout)
+
+
 def _open_response(url, cancelled):
     """Open a download connection, honoring a pending cancellation.
 
@@ -265,10 +271,7 @@ def _open_response(url, cancelled):
         raise DownloadCancelled()
     _validate_download_url(url)
     try:
-        if urllib.request.urlopen.__module__ == "urllib.request":
-            opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
-            return opener.open(url, timeout=_READ_TIMEOUT)
-        return urllib.request.urlopen(url, timeout=_READ_TIMEOUT)
+        return _open_url(url, timeout=_READ_TIMEOUT)
     except urllib.error.URLError as exc:
         # urlopen wraps socket timeouts in URLError; a pending cancel must
         # still surface as a cancellation, not a download failure.

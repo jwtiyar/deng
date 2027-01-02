@@ -556,6 +556,14 @@ class CommitInstallTests(unittest.TestCase):
             with self.assertRaises(ModelStoreError):
                 safe_extract_zip(big_zip, root / "out2", max_bytes=1024)
 
+            # Member count limit enforced
+            many_zip = root / "many.zip"
+            with zipfile.ZipFile(many_zip, "w") as zf:
+                for i in range(3):
+                    zf.writestr(f"empty-{i}.txt", b"")
+            with self.assertRaises(ModelStoreError):
+                safe_extract_zip(many_zip, root / "out3", max_members=2)
+
     def test_validate_download_url_blocks_http_and_file_by_default(self) -> None:
         from deng.provision import _HttpsOnlyRedirectHandler, _validate_download_url
 
