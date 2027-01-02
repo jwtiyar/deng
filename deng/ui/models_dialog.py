@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -134,6 +134,7 @@ class ModelsDialog(QDialog):
         self.model_list.currentItemChanged.connect(self._sync_buttons)
         self.model_list.currentItemChanged.connect(self._scroll_selection_into_view)
         self.model_list.itemDoubleClicked.connect(lambda _item: self._use_selected())
+        self.model_list.installEventFilter(self)
         content_layout.addWidget(self.model_list)
 
         download_header = QLabel("Available to Download")
@@ -232,10 +233,10 @@ class ModelsDialog(QDialog):
             self.model_list.addItem(item)
             if is_active:
                 selected_row = idx
+        self._sync_list_height()
         if entries:
             self.model_list.setCurrentRow(selected_row)
         self._sync_buttons()
-        self._sync_list_height()
         # The setCurrentRow above may have requested a scroll while the list
         # still had its pre-layout height; revisit after the layout settles.
         QTimer.singleShot(0, self._reveal_selection)
@@ -247,6 +248,8 @@ class ModelsDialog(QDialog):
         self._sync_list_height()
         if reveal:
             self._scroll_selection_into_view(self.model_list.currentItem())
+        else:
+            self._keep_selection_visible = self._is_selection_visible()
         if self.model_list.height() != before and _pass < 3:
             # The height moved again; give the layout another pass, bounded.
             QTimer.singleShot(0, lambda: self._reveal_selection(_pass + 1, reveal=reveal))
@@ -270,10 +273,59 @@ class ModelsDialog(QDialog):
         total += 2 * rows + 4
         # Monotonic within a single list population to avoid height oscillation;
         # reset in set_entries() whenever the list contents change.
-        self._list_height_boost = max(
-            self._list_height_boost, self.model_list.verticalScrollBar().maximum()
-        )
-        self.model_list.setFixedHeight(total + self._list_height_boost)
+        target = total + self._list_height_boost
+        self.model_list.setFixedHeight(target)
+        if not self.model_list.isVisible():
+            return
+        self.model_list.updateGeometries()
+        if self.model_list.viewport().height() < self.model_list.contentsRect().height():
+            return
+        overflow = self.model_list.verticalScrollBar().maximum()
+        if overflow > 0:
+            self._list_height_boost += overflow
+            self.model_list.setFixedHeight(total + self._list_height_boost)
+            self.model_list.updateGeometries()
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if (
+            watched is self.model_list
+            and event.type() == QEvent.Type.KeyPress
+            and event.key() in (Qt.Key.Key_PageDown, Qt.Key.Key_PageUp)
+            and (event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier)
+            == Qt.KeyboardModifier.NoModifier
+        ):
+            self._page_step(1 if event.key() == Qt.Key.Key_PageDown else -1)
+            return True
+        return super().eventFilter(watched, event)
+
+    def _page_step(self, direction: int) -> None:
+        count = self.model_list.count()
+        if count == 0:
+            return
+        page_h = max(1, self._scroll.viewport().height())
+        row = self.model_list.currentRow()
+        if row < 0:
+            row = 0
+        cur_rect = self.model_list.visualItemRect(self.model_list.item(row))
+        target = row
+        if direction > 0:
+            for i in range(row + 1, count):
+                if self.model_list.visualItemRect(self.model_list.item(i)).bottom() <= cur_rect.top() + page_h:
+                    target = i
+                else:
+                    break
+            if target == row:
+                target = min(count - 1, row + 1)
+        else:
+            for i in range(row - 1, -1, -1):
+                if self.model_list.visualItemRect(self.model_list.item(i)).top() >= cur_rect.bottom() - page_h:
+                    target = i
+                else:
+                    break
+            if target == row:
+                target = max(0, row - 1)
+        self.model_list.setCurrentRow(target)
+        self._scroll_selection_into_view(self.model_list.currentItem())
 
     def _is_selection_visible(self) -> bool:
         current = self.model_list.currentItem()
