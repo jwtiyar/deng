@@ -355,7 +355,7 @@ def delete_managed_model(
         raise ModelStoreError("Refusing to delete a path with parent traversal.")
     raw_root = Path(os.path.abspath(os.path.expanduser(str(models_dir))))
     raw_target = Path(os.path.abspath(os.path.expanduser(str(entry.path))))
-    if raw_target.is_symlink():
+    if raw_target.is_symlink() or (hasattr(raw_target, "is_junction") and raw_target.is_junction()):
         # A swapped entry must not redirect deletion at its target.
         raise ModelStoreError("Refusing to delete a symlinked model entry.")
     # A stale entry may no longer match its expected type: TinyASR/GGUF
@@ -378,7 +378,7 @@ def delete_managed_model(
     probe = raw_root
     for part in relative.parts[:-1]:
         probe = probe / part
-        if probe.is_symlink():
+        if probe.is_symlink() or (hasattr(probe, "is_junction") and probe.is_junction()):
             raise ModelStoreError("Refusing to delete through a symlinked folder.")
     resolved_root = raw_root.resolve()
     resolved_target = raw_target.resolve()

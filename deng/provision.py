@@ -402,23 +402,35 @@ def _commit_install(
             if cancelled():
                 raise DownloadCancelled()
             # Only recover/clean backups explicitly owned by our swap journal.
+            # Recover newest valid backup first so an obsolete earlier backup
+            # is never promoted ahead of a newer one.
             remaining_backups: list[str] = []
             owned_backup_names = _read_swap_journal(journal_path, target.name)
             if owned_backup_names:
+                recovered_name: str | None = None
+                if not target.is_symlink() and not target.exists():
+                    for owned_name in reversed(owned_backup_names):
+                        owned_backup = target.with_name(owned_name)
+                        if (
+                            not owned_backup.is_symlink()
+                            and owned_backup.exists()
+                            and _from_directory(owned_backup) is not None
+                        ):
+                            os.rename(owned_backup, target)
+                            recovered_name = owned_name
+                            break
+                target_is_valid_dir = (
+                    not target.is_symlink()
+                    and target.is_dir()
+                    and _from_directory(target) is not None
+                )
                 for owned_name in owned_backup_names:
+                    if owned_name == recovered_name:
+                        continue
                     owned_backup = target.with_name(owned_name)
                     if owned_backup.is_symlink() or not owned_backup.exists():
                         continue
-                    target_is_valid_dir = (
-                        not target.is_symlink()
-                        and target.is_dir()
-                        and _from_directory(target) is not None
-                    )
-                    if not target.is_symlink() and not target.exists():
-                        if _from_directory(owned_backup) is not None:
-                            os.rename(owned_backup, target)
-                            continue
-                    elif target_is_valid_dir:
+                    if target_is_valid_dir:
                         if owned_backup.is_dir():
                             try:
                                 shutil.rmtree(owned_backup)
@@ -430,6 +442,8 @@ def _commit_install(
                     # while target is invalid / a symlink.
                     remaining_backups.append(owned_name)
                 _write_swap_journal(journal_path, remaining_backups)
+            if cancelled():
+                raise DownloadCancelled()
             if target.is_symlink() or (target.exists() and not target.is_dir()):
                 raise NotADirectoryError(
                     f"Refusing to replace non-directory checkpoint destination: {target}"
@@ -479,7 +493,10 @@ def _commit_install(
                     shutil.rmtree(backup)
                 except OSError:
                     remaining_backups.append(backup.name)
-            _write_swap_journal(journal_path, remaining_backups)
+            try:
+                _write_swap_journal(journal_path, remaining_backups)
+            except OSError:
+                pass
             return validated
     finally:
         if staged.exists():

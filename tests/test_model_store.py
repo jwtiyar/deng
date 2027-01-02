@@ -505,6 +505,34 @@ class CommitInstallTests(unittest.TestCase):
             self.assertFalse((root / ".ct2-ckb.deng-swap").exists())
             self.assertFalse((root / "ct2-ckb.deng-old").exists())
 
+    def test_recovery_prefers_newest_valid_backup(self) -> None:
+        from deng.provision import _commit_install
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "ct2-ckb"
+            older = root / "ct2-ckb.deng-old"
+            newer = root / ".ct2-ckb.deng-old-abcdef12"
+            self._write_ct2_dir(older, b"older")
+            self._write_ct2_dir(newer, b"newer")
+            (root / ".ct2-ckb.deng-swap").write_text(
+                f"{older.name}\n{newer.name}\n", encoding="utf-8"
+            )
+            src = root / "new-ckpt"
+            self._write_ct2_dir(src, b"new")
+            real_rename = os.rename
+
+            def fail_swap(old, new):
+                if Path(old).name.startswith(".deng-new-"):
+                    raise OSError("swap failed")
+                return real_rename(old, new)
+
+            with mock.patch("deng.provision.os.rename", side_effect=fail_swap):
+                with self.assertRaises(OSError):
+                    _commit_install(src, target, validate_dest_root=root)
+
+            self.assertEqual((target / "model.bin").read_bytes(), b"newer")
+
     def test_invalid_target_does_not_discard_valid_journaled_backup(self) -> None:
         from deng.provision import _commit_install
 
