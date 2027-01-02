@@ -407,22 +407,30 @@ def delete_managed_model(
                 f"Model folder is no longer a valid CTranslate2 checkpoint; refusing to delete: {entry.path}"
             )
     # A symlinked folder between the store root and the entry must not
-    # redirect deletion at another in-store model.
-    try:
-        relative = raw_target.relative_to(raw_root)
-    except ValueError:
-        relative = None
+    # redirect deletion at another in-store model. Match against either the
+    # lexical root or the resolved root so OS-level temp prefixes (macOS
+    # /var -> /private/var, Windows 8.3 short names) still match list_models()
+    # output without skipping the intermediate-symlink walk inside the store.
+    resolved_root = raw_root.resolve()
+    relative: Path | None = None
+    walk_root = raw_root
+    for candidate_root in (raw_root, resolved_root):
+        try:
+            relative = raw_target.relative_to(candidate_root)
+            walk_root = candidate_root
+            break
+        except ValueError:
+            continue
     if relative is None or not relative.parts:
         # Not lexically inside the store: an external alias through a
         # symlink could otherwise resolve into the store and delete a real
         # in-store model.
         raise ModelStoreError("Only models in Deng's model folder can be deleted.")
-    probe = raw_root
+    probe = walk_root
     for part in relative.parts[:-1]:
         probe = probe / part
         if probe.is_symlink() or (hasattr(probe, "is_junction") and probe.is_junction()):
             raise ModelStoreError("Refusing to delete through a symlinked folder.")
-    resolved_root = raw_root.resolve()
     resolved_target = raw_target.resolve()
     if resolved_target == resolved_root or not resolved_target.is_relative_to(resolved_root):
         raise ModelStoreError("Only models in Deng's model folder can be deleted.")

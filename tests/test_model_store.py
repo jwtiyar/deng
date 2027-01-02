@@ -469,13 +469,15 @@ class CommitInstallTests(unittest.TestCase):
 
             t = threading.Thread(target=holder)
             t.start()
-            self.addCleanup(release.set)
-            self.addCleanup(lambda: t.join(timeout=5))
-            self.assertTrue(held.wait(timeout=5))
-            cancel.set()
-            with self.assertRaises(DownloadCancelled):
-                with _install_lock(target, should_cancel=cancel.is_set):
-                    self.fail("should not have acquired contended lock after cancel")
+            try:
+                self.assertTrue(held.wait(timeout=5))
+                cancel.set()
+                with self.assertRaises(DownloadCancelled):
+                    with _install_lock(target, should_cancel=cancel.is_set):
+                        self.fail("should not have acquired contended lock after cancel")
+            finally:
+                release.set()
+                t.join(timeout=5)
 
     def test_backup_cleanup_oserror_does_not_fail_completed_install(self) -> None:
         from deng.provision import _commit_install
