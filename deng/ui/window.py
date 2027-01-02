@@ -964,6 +964,13 @@ class DengWindow(QMainWindow):
         flags = self._view_flags()
         if flags["busy"] or flags["recording"]:
             return
+        prior = getattr(self, "_models_dialog", None)
+        if prior is not None and prior.has_active_downloads():
+            # A cancelled download is still winding down in the background;
+            # its worker owns this dialog, so reuse it instead of creating a
+            # second one. exec() keeps the dialog modal like a fresh open.
+            prior.exec()
+            return
         entries, active_path = self.controller.list_available_models()
         models_dir, asr_root = self.controller.models_paths()
         dialog = ModelsDialog(
@@ -981,6 +988,9 @@ class DengWindow(QMainWindow):
             on_download=self.controller.download_preset,
             parent=self,
         )
+        # Keep a reference: a cancelled download may still be running on a
+        # hidden dialog, and its QThread is parented to it.
+        self._models_dialog = dialog
         dialog.exec()
 
     def toggle_maximize(self) -> None:

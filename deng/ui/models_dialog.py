@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, Qt, QThread, QTimer, Slot
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -16,6 +17,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -25,6 +27,7 @@ from PySide6.QtWidgets import (
 from ..model_store import ModelEntry, format_size
 from ..provision import (
     MODEL_CATALOG,
+    DownloadCancelled,
     ModelPreset,
     describe_model_entry,
     preset_installed,
@@ -32,28 +35,64 @@ from ..provision import (
 from .theme import FontFamilies
 
 _ROLE_ENTRY = Qt.ItemDataRole.UserRole
+_CANCELLED_MARK = "__cancelled__"
+
+_NO_DONE = object()
+
+# Threads parked with their workers after refusing cooperative shutdown;
+# holding them avoids QThread destruction aborts and premature worker GC
+# without resorting to unsafe QThread.terminate().
+_PARKED_THREADS: set = set()
+
+
 
 
 class _DownloadWorker(QObject):
-    """Runs a preset download off the GUI thread and reports back via signals."""
+    """Runs a preset download off the GUI thread.
 
-    progress = Signal(float, str)
-    finished_ok = Signal()
-    failed = Signal(str)
+    Results are appended to a lock-guarded queue that the dialog drains from
+    the GUI thread, instead of relying on cross-thread signal delivery.
+    """
 
-    def __init__(self, preset: ModelPreset, run) -> None:
+    def __init__(self, preset: ModelPreset, run, cancel_event: threading.Event) -> None:
         super().__init__()
         self._preset = preset
         self._run = run
+        self._cancel_event = cancel_event
+        self._lock = threading.Lock()
+        self._events: list[tuple] = []
+        self._last_percent = -1
+
+    def _emit(self, event: tuple) -> None:
+        with self._lock:
+            self._events.append(event)
+
+    def take_events(self) -> list[tuple]:
+        """Return and clear pending events (drained on the GUI thread)."""
+        with self._lock:
+            events = self._events
+            self._events = []
+            return events
+
+    def _progress(self, frac: float, msg: str) -> None:
+        # Throttle at the source: incremental reads can be tiny, and the
+        # GUI only repaints per-percent anyway.
+        percent = int(frac * 100)
+        if percent == self._last_percent:
+            return
+        self._last_percent = percent
+        self._emit(("progress", frac, msg))
 
     @Slot()
     def run(self) -> None:
         try:
-            self._run(self._preset, lambda frac, msg: self.progress.emit(frac, msg))
+            self._run(self._preset, self._progress, self._cancel_event.is_set)
+        except DownloadCancelled:
+            self._emit(("done", _CANCELLED_MARK))
         except Exception as exc:  # noqa: BLE001 - surfaced verbatim to the UI
-            self.failed.emit(f"{type(exc).__name__}: {exc}")
+            self._emit(("done", f"{type(exc).__name__}: {exc}"))
         else:
-            self.finished_ok.emit()
+            self._emit(("done", None))
 
 
 class ModelsDialog(QDialog):
@@ -82,7 +121,9 @@ class ModelsDialog(QDialog):
         self.setMinimumSize(620, 440)
         self.setMaximumWidth(680)
         self._fonts = fonts
-        self._active_path = active_path.resolve() if active_path is not None else None
+        self._active_path = (
+            active_path.expanduser().resolve() if active_path is not None else None
+        )
         self._models_dir = Path(models_dir)
         self._asr_root = asr_root
         self._on_import_ct2_dir = on_import_ct2_dir
@@ -93,9 +134,13 @@ class ModelsDialog(QDialog):
         self._on_refresh = on_refresh
         self._on_download = on_download
         self._downloads: dict[str, QThread] = {}
+        self._cancel_events: dict[str, threading.Event] = {}
+        self._workers: dict[str, _DownloadWorker] = {}
         self._download_buttons: dict[str, QPushButton] = {}
         self._list_height_boost = 0
         self._keep_selection_visible = True
+        self._cancel_pending = False
+        self._download_timer: QTimer | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 18)
@@ -155,7 +200,7 @@ class ModelsDialog(QDialog):
             download_btn = QPushButton("Download")
             download_btn.setObjectName("retryButton")
             download_btn.clicked.connect(
-                lambda checked=False, p=preset: self._start_download(p)
+                lambda checked=False, p=preset: self._download_clicked(p)
             )
             self._download_buttons[preset.id] = download_btn
             name_row.addWidget(download_btn)
@@ -170,6 +215,13 @@ class ModelsDialog(QDialog):
 
         scroll.setWidget(content)
         layout.addWidget(scroll, 1)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setObjectName("loadingProgress")
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.hide()
+        layout.addWidget(self.progress_bar)
 
         self.status_label = QLabel("")
         self.status_label.setObjectName("dialogBody")
@@ -214,7 +266,9 @@ class ModelsDialog(QDialog):
         self._refresh_download_buttons()
 
     def set_entries(self, entries: list[ModelEntry], active_path: Path | None) -> None:
-        self._active_path = active_path.resolve() if active_path is not None else None
+        self._active_path = (
+            active_path.expanduser().resolve() if active_path is not None else None
+        )
         self._list_height_boost = 0
         self._keep_selection_visible = True
         self.model_list.clear()
@@ -380,37 +434,99 @@ class ModelsDialog(QDialog):
         busy = bool(self._downloads)
         for preset_id, button in self._download_buttons.items():
             preset = next(p for p in MODEL_CATALOG if p.id == preset_id)
-            if preset_installed(preset, self._models_dir, self._asr_root):
+            if preset_id in self._downloads:
+                button.setText("Cancel")
+                button.setEnabled(True)
+            elif preset_installed(preset, self._models_dir, self._asr_root):
                 button.setText("Installed")
                 button.setEnabled(False)
             else:
                 button.setText("Download")
                 button.setEnabled(not busy and self._on_download is not None)
 
+    def _download_clicked(self, preset: ModelPreset) -> None:
+        if preset.id in self._downloads:
+            event = self._cancel_events.get(preset.id)
+            if event is not None:
+                event.set()
+                self._cancel_pending = True
+                self._set_status("Cancelling download…")
+            return
+        self._start_download(preset)
+
     def _start_download(self, preset: ModelPreset) -> None:
         if self._on_download is None or preset.id in self._downloads:
             return
         self._set_status(f"Downloading {preset.name}…")
+        cancel_event = threading.Event()
         thread = QThread(self)
-        worker = _DownloadWorker(preset, self._on_download)
+        worker = _DownloadWorker(preset, self._on_download, cancel_event)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
-        worker.progress.connect(
-            lambda frac, msg: self._set_status(f"{msg} ({frac:.0%})")
-        )
-        worker.finished_ok.connect(lambda pid=preset.id: self._download_done(pid, None))
-        worker.failed.connect(lambda err, pid=preset.id: self._download_done(pid, err))
         thread.finished.connect(worker.deleteLater)
         self._downloads[preset.id] = thread
+        self._cancel_events[preset.id] = cancel_event
+        self._workers[preset.id] = worker
+        if self._download_timer is None:
+            self._download_timer = QTimer(self)
+            self._download_timer.setInterval(50)
+            self._download_timer.timeout.connect(self._drain_download_events)
+            app = QApplication.instance()
+            if app is not None:
+                # Workers must terminate before this dialog can be destroyed
+                # at application exit, or Qt aborts on a running QThread.
+                app.aboutToQuit.connect(self.shutdown_downloads)
+        if not self._download_timer.isActive():
+            self._download_timer.start()
         self._refresh_download_buttons()
         thread.start()
 
+    def _drain_download_events(self) -> None:
+        """Apply queued worker events in FIFO order on the GUI thread.
+
+        Progress events are coalesced: only the newest fraction per drain
+        is applied, so a burst of tiny incremental reads cannot flood the
+        GUI with redundant repaints.
+        """
+        for preset_id, worker in list(self._workers.items()):
+            events = worker.take_events()
+            if not events:
+                continue
+            last_progress = None
+            done_error = _NO_DONE
+            for event in events:
+                if event[0] == "progress":
+                    last_progress = event
+                else:
+                    done_error = event[1]
+            if done_error is not _NO_DONE:
+                self._download_done(preset_id, done_error)
+            elif last_progress is not None:
+                self._apply_download_progress(last_progress[1], last_progress[2])
+        if not self._downloads:
+            if self._download_timer is not None:
+                self._download_timer.stop()
+
+    def _apply_download_progress(self, frac: float, msg: str) -> None:
+        if self._cancel_pending:
+            # Late progress must not overwrite the cancellation notice.
+            return
+        self.progress_bar.show()
+        self.progress_bar.setValue(int(frac * 100))
+        self._set_status(f"{msg} ({frac:.0%})")
+
     def _download_done(self, preset_id: str, error: str | None) -> None:
         thread = self._downloads.pop(preset_id, None)
+        self._cancel_events.pop(preset_id, None)
+        self._workers.pop(preset_id, None)
+        self._cancel_pending = False
         if thread is not None:
             thread.quit()
             thread.wait(5000)
-        if error:
+        self.progress_bar.hide()
+        if error == _CANCELLED_MARK:
+            self._set_status("Download cancelled.")
+        elif error:
             self._set_status(f"Download failed: {error}")
         else:
             self._set_status("Download complete. Pick a model and press Use Selected.")
@@ -423,10 +539,47 @@ class ModelsDialog(QDialog):
             reveal = self._keep_selection_visible
             QTimer.singleShot(0, lambda r=reveal: self._reveal_selection(reveal=r))
 
+    def has_active_downloads(self) -> bool:
+        """True while a download worker is still running."""
+        return bool(self._downloads)
+
+    def shutdown_downloads(self, wait_ms: int = 20000) -> None:
+        """Stop all download workers before the dialog can be destroyed.
+
+        Runs on application exit: a running QThread must never outlive its
+        parent dialog, or Qt aborts the process. Cancel events make the
+        worker return promptly (bounded by the socket stall timeout), and
+        quit() ends the thread's event loop even though the drain timer no
+        longer fires once the event loop is shutting down.
+        """
+        if self._download_timer is not None:
+            self._download_timer.stop()
+        for event in self._cancel_events.values():
+            event.set()
+        for preset_id, thread in list(self._downloads.items()):
+            worker = self._workers.pop(preset_id, None)
+            self._downloads.pop(preset_id, None)
+            self._cancel_events.pop(preset_id, None)
+            if thread is None:
+                continue
+            thread.quit()
+            if not thread.wait(wait_ms):
+                thread.setParent(None)
+                parked = (thread, worker)
+                _PARKED_THREADS.add(parked)
+                thread.finished.connect(lambda p=parked: _PARKED_THREADS.discard(p))
+                if thread.isFinished():
+                    _PARKED_THREADS.discard(parked)
+
     def _allow_close(self) -> bool:
         if not self._downloads:
             return True
-        self._set_status("A download is still in progress. Wait for it to finish.")
+        if self._cancel_pending:
+            # Cancel was pressed; the worker winds down in the background
+            # (the event timer keeps draining) and the dialog may close even
+            # if a stalled server holds the transfer open.
+            return True
+        self._set_status("A download is still in progress. Press Cancel or wait for it to finish.")
         return False
 
     def accept(self) -> None:  # noqa: D102 - guard against active downloads
@@ -449,9 +602,17 @@ class ModelsDialog(QDialog):
             self.btn_use.setEnabled(False)
             self.btn_delete.setEnabled(False)
             return
-        is_active = self._active_path is not None and entry.path.resolve() == self._active_path
+        entry_path = entry.path.expanduser().resolve()
+        models_root = self._models_dir.expanduser().resolve()
+        is_active = self._active_path is not None and entry_path == self._active_path
+        conflicts_with_active = self._active_path is not None and (
+            is_active
+            or entry_path in self._active_path.parents
+            or self._active_path in entry_path.parents
+        )
+        in_store = entry_path != models_root and entry_path.is_relative_to(models_root)
         self.btn_use.setEnabled(not is_active)
-        self.btn_delete.setEnabled(entry.managed and not is_active)
+        self.btn_delete.setEnabled(in_store and not conflicts_with_active)
 
     def _set_status(self, message: str) -> None:
         self.status_label.setText(message)
@@ -523,7 +684,7 @@ class ModelsDialog(QDialog):
             return
         reply = QMessageBox.question(
             self,
-            "Delete imported model",
+            "Delete model",
             f"Delete {entry.name} from Deng's model folder?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,

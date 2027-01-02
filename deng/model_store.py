@@ -345,17 +345,66 @@ def delete_managed_model(
     models_dir: Path,
     active_path: Path | None = None,
 ) -> None:
-    """Delete a user-imported model inside models_dir. Never touches external or active models."""
-    resolved_root = Path(models_dir).expanduser().resolve()
-    resolved_target = entry.path.expanduser().resolve()
-    if not entry.managed or resolved_target.parent != resolved_root:
-        raise ModelStoreError("Only imported models in Deng's model folder can be deleted.")
-    if active_path is not None and resolved_target == Path(active_path).expanduser().resolve():
-        raise ModelStoreError("Switch to another model before deleting the active model.")
+    """Delete an app-managed model inside models_dir. Never touches external or active models."""
+    # Lexical absolute normalization (no symlink resolution): a relative
+    # store root and an absolute entry path must still compare correctly,
+    # or the symlink-component walk below would be skipped.
+    if ".." in Path(str(models_dir)).parts or ".." in Path(str(entry.path)).parts:
+        # Parent traversal can skip the symlink-component walk after
+        # normalization and delete a different file than the entry names.
+        raise ModelStoreError("Refusing to delete a path with parent traversal.")
+    raw_root = Path(os.path.abspath(os.path.expanduser(str(models_dir))))
+    raw_target = Path(os.path.abspath(os.path.expanduser(str(entry.path))))
+    if raw_target.is_symlink() or (hasattr(raw_target, "is_junction") and raw_target.is_junction()):
+        # A swapped entry must not redirect deletion at its target.
+        raise ModelStoreError("Refusing to delete a symlinked model entry.")
+    # A stale entry may no longer match its expected type: TinyASR/GGUF
+    # models are files, CT2 models are folders.
+    if entry.format in ("tinyasr", "gguf") and not raw_target.is_file():
+        raise ModelStoreError(f"Model entry is not a file anymore; refusing to delete: {entry.path}")
+    if entry.format == "ct2":
+        if not raw_target.is_dir():
+            raise ModelStoreError(f"Model entry is not a folder anymore; refusing to delete: {entry.path}")
+        if not all((raw_target / fname).is_file() for fname in ("config.json", "model.bin", "vocabulary.json")):
+            raise ModelStoreError(
+                f"Model folder is no longer a valid CTranslate2 checkpoint; refusing to delete: {entry.path}"
+            )
+    # A symlinked folder between the store root and the entry must not
+    # redirect deletion at another in-store model.
+    try:
+        relative = raw_target.relative_to(raw_root)
+    except ValueError:
+        relative = None
+    if relative is None or not relative.parts:
+        # Not lexically inside the store: an external alias through a
+        # symlink could otherwise resolve into the store and delete a real
+        # in-store model.
+        raise ModelStoreError("Only models in Deng's model folder can be deleted.")
+    probe = raw_root
+    for part in relative.parts[:-1]:
+        probe = probe / part
+        if probe.is_symlink() or (hasattr(probe, "is_junction") and probe.is_junction()):
+            raise ModelStoreError("Refusing to delete through a symlinked folder.")
+    resolved_root = raw_root.resolve()
+    resolved_target = raw_target.resolve()
+    if resolved_target == resolved_root or not resolved_target.is_relative_to(resolved_root):
+        raise ModelStoreError("Only models in Deng's model folder can be deleted.")
+    if active_path is not None:
+        resolved_active = Path(active_path).expanduser().resolve()
+        # Refuse both directions: deleting a folder that contains the active
+        # model, and deleting something inside the active model's directory.
+        if (
+            resolved_active == resolved_target
+            or resolved_target in resolved_active.parents
+            or resolved_active in resolved_target.parents
+        ):
+            raise ModelStoreError("Switch to another model before deleting the active model.")
     if resolved_target.is_dir():
         shutil.rmtree(resolved_target)
     elif resolved_target.is_file():
         resolved_target.unlink()
+    else:
+        raise ModelStoreError("Refusing to delete an unrecognized model entry.")
 
 
 def load_active_model(data_dir: Path) -> ModelEntry | None:
