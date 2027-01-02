@@ -1,3 +1,4 @@
+import os
 import tempfile
 import unittest
 import zipfile
@@ -41,11 +42,12 @@ class ProvisionTests(unittest.TestCase):
 
             dest = base / "dest"
             events = []
-            result = provision.download_model(
-                dest,
-                url=zip_path.as_uri(),
-                progress=lambda frac, msg: events.append((frac, msg)),
-            )
+            with mock.patch.dict(os.environ, {"DENG_ALLOW_LOCAL_MODEL_URL": "1"}):
+                result = provision.download_model(
+                    dest,
+                    url=zip_path.as_uri(),
+                    progress=lambda frac, msg: events.append((frac, msg)),
+                )
 
             self.assertEqual(result.name, "ct2-ckb-v3")
             self.assertTrue((dest / "ct2-ckb-v3" / "model.bin").is_file())
