@@ -362,8 +362,13 @@ def delete_managed_model(
     # models are files, CT2 models are folders.
     if entry.format in ("tinyasr", "gguf") and not raw_target.is_file():
         raise ModelStoreError(f"Model entry is not a file anymore; refusing to delete: {entry.path}")
-    if entry.format == "ct2" and not raw_target.is_dir():
-        raise ModelStoreError(f"Model entry is not a folder anymore; refusing to delete: {entry.path}")
+    if entry.format == "ct2":
+        if not raw_target.is_dir():
+            raise ModelStoreError(f"Model entry is not a folder anymore; refusing to delete: {entry.path}")
+        if not all((raw_target / fname).is_file() for fname in ("config.json", "model.bin", "vocabulary.json")):
+            raise ModelStoreError(
+                f"Model folder is no longer a valid CTranslate2 checkpoint; refusing to delete: {entry.path}"
+            )
     # A symlinked folder between the store root and the entry must not
     # redirect deletion at another in-store model.
     try:

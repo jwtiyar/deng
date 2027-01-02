@@ -348,10 +348,7 @@ def _write_swap_journal(journal_path: Path, backup_names: list[str]) -> None:
 def _read_swap_journal(journal_path: Path, target_name: str) -> list[str]:
     if journal_path.is_symlink() or not journal_path.is_file():
         return []
-    try:
-        lines = journal_path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return []
+    lines = journal_path.read_text(encoding="utf-8").splitlines()
     return [n.strip() for n in lines if _is_owned_backup_name(n.strip(), target_name)]
 
 
@@ -392,6 +389,25 @@ def _commit_install(
 
     canonical_backup = target.with_name(target.name + ".deng-old")
     journal_path = target.with_name(f".{target.name}.deng-swap")
+    # Recover any interrupted swap before staging so a disk-full staging error
+    # cannot leave the previous valid checkpoint stranded in its backup.
+    with _install_lock(target, should_cancel=should_cancel):
+        if cancelled():
+            raise DownloadCancelled()
+        owned_backup_names = _read_swap_journal(journal_path, target.name)
+        if owned_backup_names and not target.is_symlink() and not target.exists():
+            for owned_name in reversed(owned_backup_names):
+                owned_backup = target.with_name(owned_name)
+                if (
+                    not owned_backup.is_symlink()
+                    and owned_backup.exists()
+                    and _from_directory(owned_backup) is not None
+                ):
+                    os.rename(owned_backup, target)
+                    _write_swap_journal(
+                        journal_path, [n for n in owned_backup_names if n != owned_name]
+                    )
+                    break
     staged = Path(tempfile.mkdtemp(prefix=f".deng-new-{target.name}-", dir=target.parent))
     try:
         copy_fn = _copy_file if should_cancel is not None else shutil.copy2
@@ -550,7 +566,10 @@ def download_model(
         extract_dir = Path(tmp) / "extracted"
         extract_dir.mkdir()
         with zipfile.ZipFile(archive) as bundle:
-            bundle.extractall(extract_dir)
+            for member in bundle.infolist():
+                if cancelled():
+                    raise DownloadCancelled()
+                bundle.extract(member, extract_dir)
 
         candidates = [
             path
@@ -643,9 +662,17 @@ def download_tzf_model(
             unpacked = Path(out_name)
             try:
                 with gzip.open(tmp_path, "rb") as src, unpacked.open("wb") as out:
-                    shutil.copyfileobj(src, out, length=1 << 20)
+                    while True:
+                        if cancelled():
+                            raise DownloadCancelled()
+                        chunk = src.read(1 << 20)
+                        if not chunk:
+                            break
+                        out.write(chunk)
                 tmp_path.unlink()
                 candidate = unpacked
+                if cancelled():
+                    raise DownloadCancelled()
             except Exception:
                 unpacked.unlink(missing_ok=True)
                 raise
