@@ -701,6 +701,40 @@ class ModelsDialogLayoutTests(unittest.TestCase):
             "selection revealed by growing at scroll 0 must stay visible after shrinking",
         )
 
+    def test_delete_disabled_for_ancestor_and_descendant_of_active(self):
+        bundle = self.root / "ct2-bundle"
+        active_inner = bundle / "ct2-ckb"
+        nested_child = active_inner / "sub-ckpt"
+        nested_child.mkdir(parents=True)
+        self.entries = [
+            ModelEntry(
+                name="ct2-bundle",
+                format="ct2",
+                path=bundle,
+                size_bytes=128,
+                managed=True,
+            ),
+            ModelEntry(
+                name="sub-ckpt",
+                format="ct2",
+                path=nested_child,
+                size_bytes=64,
+                managed=True,
+            ),
+        ]
+        self.active = active_inner
+        dialog = self._dialog()
+        dialog.show()
+        self.app.processEvents()
+
+        dialog.model_list.setCurrentRow(0)
+        self.app.processEvents()
+        self.assertFalse(dialog.btn_delete.isEnabled())
+
+        dialog.model_list.setCurrentRow(1)
+        self.app.processEvents()
+        self.assertFalse(dialog.btn_delete.isEnabled())
+
     def test_theme_styles_inputs_and_list_items(self):
         sheet = build_stylesheet(self.fonts)
         self.assertIn("QLineEdit#commandInput", sheet)
@@ -846,15 +880,18 @@ class ModelsDialogDownloadTests(unittest.TestCase):
         dialog.shutdown_downloads()
         self.assertFalse(thread.isRunning())
 
-    def test_shutdown_terminates_worker_that_ignores_cancel(self):
+    def test_shutdown_parks_worker_that_ignores_cancel_without_terminate(self):
         import threading
 
+        from deng.ui.models_dialog import _PARKED_THREADS
+
         started = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
 
         def stubborn_run(preset, progress, should_cancel=None):
             started.set()
-            # Ignores cancellation, e.g. blocked in a long extraction.
-            time.sleep(30)
+            release.wait(5)
 
         dialog = self._dialog(stubborn_run)
         dialog.show()
@@ -863,10 +900,17 @@ class ModelsDialogDownloadTests(unittest.TestCase):
         self.assertTrue(started.wait(2))
         thread = next(iter(dialog._downloads.values()))
         self.assertTrue(thread.isRunning())
-        # The wait must not hang forever at process exit: a worker that
-        # ignores cancellation is terminated as a last resort.
-        dialog.shutdown_downloads(wait_ms=300)
-        self.assertFalse(thread.isRunning())
+        with mock.patch.object(thread, "terminate") as terminate_spy:
+            dialog.shutdown_downloads(wait_ms=100)
+            terminate_spy.assert_not_called()
+        self.assertIsNone(thread.parent())
+        parked = [item for item in _PARKED_THREADS if item[0] is thread]
+        self.assertEqual(len(parked), 1)
+        release.set()
+        self.assertTrue(
+            _pump_until(self.app, lambda: not thread.isRunning() and all(item[0] is not thread for item in _PARKED_THREADS)),
+            "parked thread must finish and unpark once released",
+        )
 
     def test_progress_events_throttled_per_percent(self):
         import threading
@@ -973,7 +1017,30 @@ class ProvisionCancelTests(unittest.TestCase):
 
     @mock.patch("deng.provision.urllib.request.urlopen")
     def test_tzf_cancel_during_transfer_aborts_cleanly(self, urlopen):
-        urlopen.return_value = self._fake_response([b"TZ" + b"a" * 4096])
+        cancel_flag = [False]
+
+        class _Chunked:
+            headers = {"Content-Length": str(len(b"TZ" + b"a" * 4096) + 4096)}
+
+            def __init__(self):
+                self._chunks = [b"TZ" + b"a" * 4096, b"b" * 4096]
+                self.read_calls = 0
+
+            def read(self, size=-1):  # noqa: ARG002 - urllib API shape
+                self.read_calls += 1
+                chunk = self._chunks.pop(0) if self._chunks else b""
+                if self.read_calls == 1:
+                    cancel_flag[0] = True
+                return chunk
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        resp = _Chunked()
+        urlopen.return_value = resp
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "models" / "tinyasr-ku" / "ku.tzf"
             dest.parent.mkdir(parents=True)
@@ -982,17 +1049,26 @@ class ProvisionCancelTests(unittest.TestCase):
                     "http://example/ku.tzf",
                     dest,
                     progress=lambda frac, msg: None,
-                    should_cancel=lambda: True,  # checked before the first chunk
+                    should_cancel=lambda: cancel_flag[0],
                 )
+            urlopen.assert_called_once()
+            self.assertEqual(resp.read_calls, 1)
             self.assertFalse(dest.exists())
             self.assertEqual(list(dest.parent.iterdir()), [])
 
     @mock.patch("deng.provision.urllib.request.urlopen")
     def test_tzf_stall_with_pending_cancel_reports_cancelled(self, urlopen):
+        cancel_flag = [False]
+
         class _Stalled:
             headers = {"Content-Length": "100"}
 
+            def __init__(self):
+                self.read_calls = 0
+
             def read(self, size=-1):  # noqa: ARG002 - urllib API shape
+                self.read_calls += 1
+                cancel_flag[0] = True
                 raise TimeoutError("socket read timed out")
 
             def __enter__(self):
@@ -1001,15 +1077,8 @@ class ProvisionCancelTests(unittest.TestCase):
             def __exit__(self, *exc):
                 return False
 
-        urlopen.return_value = _Stalled()
-        # False at the loop check, True when the stalled read times out.
-        seen = []
-
-        def should_cancel():
-            if seen:
-                return True
-            seen.append(1)
-            return False
+        stalled = _Stalled()
+        urlopen.return_value = stalled
 
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "models" / "tinyasr-ku" / "ku.tzf"
@@ -1021,8 +1090,9 @@ class ProvisionCancelTests(unittest.TestCase):
                     "http://example/ku.tzf",
                     dest,
                     progress=lambda frac, msg: None,
-                    should_cancel=should_cancel,
+                    should_cancel=lambda: cancel_flag[0],
                 )
+            self.assertEqual(stalled.read_calls, 1)
             self.assertFalse(dest.exists())
             self.assertEqual(list(dest.parent.iterdir()), [])
 
@@ -1067,10 +1137,17 @@ class ProvisionCancelTests(unittest.TestCase):
 
     @mock.patch("deng.provision.urllib.request.urlopen")
     def test_tzf_trickle_transfer_honors_cancel_between_pieces(self, urlopen):
+        cancel_flag = [False]
+
         class _Trickle:
             headers = {"Content-Length": "100"}
 
+            def __init__(self):
+                self.read1_calls = 0
+
             def read1(self, size):  # noqa: ARG002 - http.client API shape
+                self.read1_calls += 1
+                cancel_flag[0] = True
                 return b"TZ"  # one tiny piece per call, never a full chunk
 
             def __enter__(self):
@@ -1079,16 +1156,8 @@ class ProvisionCancelTests(unittest.TestCase):
             def __exit__(self, *exc):
                 return False
 
-        urlopen.return_value = _Trickle()
-        # Cancel after the first trickled piece: read1 must return control
-        # between pieces so the loop notices.
-        pieces = iter([False, True])
-
-        def should_cancel():
-            try:
-                return next(pieces)
-            except StopIteration:
-                return True
+        trickle = _Trickle()
+        urlopen.return_value = trickle
 
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "models" / "tinyasr-ku" / "ku.tzf"
@@ -1098,8 +1167,9 @@ class ProvisionCancelTests(unittest.TestCase):
                     "http://example/ku.tzf",
                     dest,
                     progress=lambda frac, msg: None,
-                    should_cancel=should_cancel,
+                    should_cancel=lambda: cancel_flag[0],
                 )
+            self.assertEqual(trickle.read1_calls, 1)
     @mock.patch("deng.provision.urllib.request.urlopen")
     def test_tzf_cancel_during_wrapped_connect_timeout_reports_cancelled(self, urlopen):
         import urllib.error

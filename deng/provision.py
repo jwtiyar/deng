@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import os
 import shutil
 import sys
 import tempfile
+import threading
 import urllib.error
 import urllib.request
+import uuid
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -251,44 +254,117 @@ def _open_response(url, cancelled):
         raise
 
 
-def _commit_install(source: Path, target: Path) -> None:
+_INSTALL_LOCKS_GUARD = threading.Lock()
+_INSTALL_LOCKS: dict[Path, threading.Lock] = {}
+
+
+@contextlib.contextmanager
+def _install_lock(target: Path):
+    """Serialize installs targeting the same checkpoint path across threads and processes."""
+    key = target.expanduser().resolve()
+    with _INSTALL_LOCKS_GUARD:
+        thread_lock = _INSTALL_LOCKS.setdefault(key, threading.Lock())
+    lock_path = target.with_name(f".{target.name}.deng.lock")
+    with thread_lock:
+        lock_file = lock_path.open("a+b")
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                lock_file.seek(0)
+                if lock_path.stat().st_size == 0:
+                    lock_file.write(b"\x00")
+                    lock_file.flush()
+                    lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if os.name == "nt":
+                    import msvcrt
+
+                    lock_file.seek(0)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_file.close()
+
+
+def _commit_install(source: Path, target: Path, should_cancel=None) -> None:
     """Install a checkpoint at target without ever losing the previous one.
 
     The new model is staged on the destination filesystem and swapped in
     with atomic renames: the previous model is renamed aside first, staged
     data is renamed into place, and the backup is removed only once the
     new model is installed. A previous swap interrupted between the two
-    renames is recovered first - the backup then holds the only valid
-    model and must never be discarded.
+    renames is recovered first when the canonical backup holds a valid
+    checkpoint - never discard or overwrite unrelated siblings.
     """
-    backup = target.with_name(target.name + ".deng-old")
-    # Sweep staging directories from an interrupted earlier attempt.
-    for stale in target.parent.glob(".deng-new-*"):
-        shutil.rmtree(stale, ignore_errors=True)
-    if backup.exists() and not target.exists():
-        # Interrupted mid-swap: recover the previous model before anything
-        # else touches the destination.
-        os.rename(backup, target)
-    if backup.is_dir():
-        shutil.rmtree(backup)
-    elif backup.exists():
-        backup.unlink()
-    staged = Path(tempfile.mkdtemp(prefix=".deng-new-", dir=target.parent))
+
+    def cancelled() -> bool:
+        return should_cancel is not None and should_cancel()
+
+    def _copy_file(src: str, dst: str) -> str:
+        with open(src, "rb") as reader, open(dst, "wb") as writer:
+            while True:
+                if cancelled():
+                    raise DownloadCancelled()
+                chunk = reader.read(1 << 20)
+                if not chunk:
+                    break
+                writer.write(chunk)
+        shutil.copystat(src, dst)
+        return dst
+
+    if cancelled():
+        raise DownloadCancelled()
+
+    canonical_backup = target.with_name(target.name + ".deng-old")
+    staged = Path(tempfile.mkdtemp(prefix=f".deng-new-{target.name}-", dir=target.parent))
     try:
-        shutil.copytree(source, staged, dirs_exist_ok=True)
-        if target.exists():
-            os.rename(target, backup)
-        try:
-            os.rename(staged, target)
-        except Exception:
-            if backup.exists() and not target.exists():
-                os.rename(backup, target)
-            raise
-        # The new model is in place; the old one can go.
-        if backup.is_dir():
-            shutil.rmtree(backup)
-        elif backup.exists():
-            backup.unlink()
+        copy_fn = _copy_file if should_cancel is not None else shutil.copy2
+        shutil.copytree(source, staged, dirs_exist_ok=True, copy_function=copy_fn)
+        if cancelled():
+            raise DownloadCancelled()
+        with _install_lock(target):
+            if cancelled():
+                raise DownloadCancelled()
+            if (
+                not target.is_symlink()
+                and not target.exists()
+                and not canonical_backup.is_symlink()
+                and _from_directory(canonical_backup) is not None
+            ):
+                # Interrupted mid-swap: recover the previous model before anything
+                # else touches the destination.
+                os.rename(canonical_backup, target)
+            if target.is_symlink() or (target.exists() and not target.is_dir()):
+                raise NotADirectoryError(
+                    f"Refusing to replace non-directory checkpoint destination: {target}"
+                )
+            backup: Path | None = None
+            if target.is_dir():
+                if not canonical_backup.is_symlink() and not canonical_backup.exists():
+                    backup = canonical_backup
+                else:
+                    backup = target.with_name(f".{target.name}.deng-old-{uuid.uuid4().hex[:8]}")
+                os.rename(target, backup)
+            try:
+                os.rename(staged, target)
+            except Exception:
+                if backup is not None and backup.is_dir() and not target.exists():
+                    os.rename(backup, target)
+                raise
+            # The new model is in place; our backup can go.
+            if backup is not None and backup.is_dir():
+                shutil.rmtree(backup)
     finally:
         if staged.exists():
             shutil.rmtree(staged)
@@ -353,7 +429,7 @@ def download_model(
                 if cancelled():
                     raise DownloadCancelled()
                 target = dest_root / "ct2-ckb"
-                _commit_install(extract_dir, target)
+                _commit_install(extract_dir, target, should_cancel=should_cancel)
                 checkpoint = _from_directory(target, dest_root)
                 assert checkpoint is not None
                 throttled(1.0, "Model ready")
@@ -365,7 +441,7 @@ def download_model(
         if cancelled():
             raise DownloadCancelled()
         target = dest_root / source.name
-        _commit_install(source, target)
+        _commit_install(source, target, should_cancel=should_cancel)
         checkpoint = _from_directory(target, dest_root)
         if checkpoint is None:
             raise FileNotFoundError("Extracted checkpoint failed validation")

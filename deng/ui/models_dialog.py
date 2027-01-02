@@ -39,8 +39,9 @@ _CANCELLED_MARK = "__cancelled__"
 
 _NO_DONE = object()
 
-# Threads parked at process exit after refusing both cooperative and forced
-# shutdown; holding them prevents QThread destruction aborts.
+# Threads parked with their workers after refusing cooperative shutdown;
+# holding them avoids QThread destruction aborts and premature worker GC
+# without resorting to unsafe QThread.terminate().
 _PARKED_THREADS: set = set()
 
 
@@ -120,7 +121,9 @@ class ModelsDialog(QDialog):
         self.setMinimumSize(620, 440)
         self.setMaximumWidth(680)
         self._fonts = fonts
-        self._active_path = active_path.resolve() if active_path is not None else None
+        self._active_path = (
+            active_path.expanduser().resolve() if active_path is not None else None
+        )
         self._models_dir = Path(models_dir)
         self._asr_root = asr_root
         self._on_import_ct2_dir = on_import_ct2_dir
@@ -263,7 +266,9 @@ class ModelsDialog(QDialog):
         self._refresh_download_buttons()
 
     def set_entries(self, entries: list[ModelEntry], active_path: Path | None) -> None:
-        self._active_path = active_path.resolve() if active_path is not None else None
+        self._active_path = (
+            active_path.expanduser().resolve() if active_path is not None else None
+        )
         self._list_height_boost = 0
         self._keep_selection_visible = True
         self.model_list.clear()
@@ -551,24 +556,20 @@ class ModelsDialog(QDialog):
             self._download_timer.stop()
         for event in self._cancel_events.values():
             event.set()
-        for thread in list(self._downloads.values()):
+        for preset_id, thread in list(self._downloads.items()):
+            worker = self._workers.pop(preset_id, None)
+            self._downloads.pop(preset_id, None)
+            self._cancel_events.pop(preset_id, None)
             if thread is None:
                 continue
             thread.quit()
-            # A stalled read fails within the 15s socket timeout, but
-            # connection setup, extraction, or validation can run longer.
             if not thread.wait(wait_ms):
-                # Last resort at process exit: the alternative is Qt
-                # aborting on destruction of a running QThread. Installs
-                # are committed via a rename-aside swap, so even here the
-                # previous model cannot be lost.
-                thread.terminate()
-                if not thread.wait(5000):
-                    # Truly stuck: park it so destroying the dialog cannot
-                    # abort the process on a running QThread.
-                    thread.setParent(None)
-                    _PARKED_THREADS.add(thread)
-                    thread.finished.connect(lambda t=thread: _PARKED_THREADS.discard(t))
+                thread.setParent(None)
+                parked = (thread, worker)
+                _PARKED_THREADS.add(parked)
+                thread.finished.connect(lambda p=parked: _PARKED_THREADS.discard(p))
+                if thread.isFinished():
+                    _PARKED_THREADS.discard(parked)
 
     def _allow_close(self) -> bool:
         if not self._downloads:
@@ -601,16 +602,17 @@ class ModelsDialog(QDialog):
             self.btn_use.setEnabled(False)
             self.btn_delete.setEnabled(False)
             return
-        is_active = self._active_path is not None and entry.path.resolve() == self._active_path
-        in_store = (
-            entry.path.expanduser().resolve().is_relative_to(
-                self._models_dir.expanduser().resolve()
-            )
+        entry_path = entry.path.expanduser().resolve()
+        models_root = self._models_dir.expanduser().resolve()
+        is_active = self._active_path is not None and entry_path == self._active_path
+        conflicts_with_active = self._active_path is not None and (
+            is_active
+            or entry_path in self._active_path.parents
+            or self._active_path in entry_path.parents
         )
+        in_store = entry_path != models_root and entry_path.is_relative_to(models_root)
         self.btn_use.setEnabled(not is_active)
-        # Anything Deng installed into its model folder is deletable:
-        # imported models and downloaded presets alike.
-        self.btn_delete.setEnabled(in_store and not is_active)
+        self.btn_delete.setEnabled(in_store and not conflicts_with_active)
 
     def _set_status(self, message: str) -> None:
         self.status_label.setText(message)

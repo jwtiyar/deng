@@ -389,27 +389,170 @@ class CommitInstallTests(unittest.TestCase):
             # No staging leftovers.
             self.assertEqual(list(root.glob(".deng-new-*")), [])
 
+    def _write_ct2_dir(self, path: Path, payload: bytes) -> None:
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "config.json").write_text("{}", encoding="utf-8")
+        (path / "vocabulary.json").write_text("[]", encoding="utf-8")
+        (path / "model.bin").write_bytes(payload)
+
     def test_interrupted_swap_is_recovered_on_next_install(self) -> None:
         from deng.provision import _commit_install
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             target = root / "ct2-ckb"
-            target.mkdir()
-            (target / "model.bin").write_bytes(b"old")
+            self._write_ct2_dir(target, b"old")
             # Simulate a swap interrupted between the two renames: the
-            # previous model is only in the backup, target is gone.
+            # previous valid checkpoint is only in the backup, target is gone.
             os.rename(target, root / "ct2-ckb.deng-old")
-            (root / ".deng-new-interrupted").mkdir()
+            unrelated_stage = root / ".deng-new-other"
+            unrelated_stage.mkdir()
+            (unrelated_stage / "keep.txt").write_text("keep", encoding="utf-8")
             src = root / "new-ckpt"
-            src.mkdir()
-            (src / "model.bin").write_bytes(b"new")
+            self._write_ct2_dir(src, b"new")
             _commit_install(src, target)
             # The interrupted installation recovered the previous model,
-            # then installed the new one, and left nothing behind.
+            # then installed the new one, and left unrelated staging untouched.
             self.assertEqual((target / "model.bin").read_bytes(), b"new")
             self.assertFalse((root / "ct2-ckb.deng-old").exists())
-            self.assertEqual(list(root.glob(".deng-new-*")), [])
+            self.assertTrue((unrelated_stage / "keep.txt").is_file())
+            self.assertEqual(list(root.glob(".deng-new-ct2-ckb-*")), [])
+
+    def test_unrelated_existing_deng_old_is_not_deleted(self) -> None:
+        from deng.provision import _commit_install
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "ct2-ckb"
+            self._write_ct2_dir(target, b"old")
+            unrelated_old = root / "ct2-ckb.deng-old"
+            unrelated_old.mkdir()
+            (unrelated_old / "notes.txt").write_text("preserve me", encoding="utf-8")
+            src = root / "new-ckpt"
+            self._write_ct2_dir(src, b"new")
+            _commit_install(src, target)
+            self.assertEqual((target / "model.bin").read_bytes(), b"new")
+            self.assertTrue((unrelated_old / "notes.txt").is_file())
+            self.assertEqual(list(root.glob(".ct2-ckb.deng-old-*")), [])
+
+    def test_failed_second_rename_rolls_back_previous_model(self) -> None:
+        from deng.provision import _commit_install
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "ct2-ckb"
+            self._write_ct2_dir(target, b"old")
+            src = root / "new-ckpt"
+            self._write_ct2_dir(src, b"new")
+            real_rename = os.rename
+            calls = [0]
+
+            def flaky_rename(old, new):
+                calls[0] += 1
+                if calls[0] == 2:
+                    raise OSError("simulated second rename failure")
+                return real_rename(old, new)
+
+            with mock.patch("deng.provision.os.rename", side_effect=flaky_rename):
+                with self.assertRaises(OSError):
+                    _commit_install(src, target)
+
+            self.assertEqual((target / "model.bin").read_bytes(), b"old")
+            self.assertFalse((root / "ct2-ckb.deng-old").exists())
+            self.assertEqual(list(root.glob(".deng-new-ct2-ckb-*")), [])
+
+    def test_concurrent_installs_preserve_staging_and_swap_safely(self) -> None:
+        import threading
+
+        from deng.provision import _commit_install
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "ct2-ckb"
+            self._write_ct2_dir(target, b"initial")
+            src_a = root / "src-a"
+            src_b = root / "src-b"
+            self._write_ct2_dir(src_a, b"payload-a")
+            self._write_ct2_dir(src_b, b"payload-b")
+            barrier = threading.Barrier(2)
+            errors: list[Exception] = []
+
+            def worker(src: Path) -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    _commit_install(src, target)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=worker, args=(src_a,))
+            t2 = threading.Thread(target=worker, args=(src_b,))
+            t1.start()
+            t2.start()
+            t1.join(timeout=5)
+            t2.join(timeout=5)
+
+            self.assertEqual(errors, [])
+            self.assertIn((target / "model.bin").read_bytes(), {b"payload-a", b"payload-b"})
+            self.assertTrue((target / "config.json").is_file())
+            self.assertTrue((target / "vocabulary.json").is_file())
+            self.assertEqual(list(root.glob(".deng-new-ct2-ckb-*")), [])
+
+    def test_existing_non_directory_destinations_rejected(self) -> None:
+        from deng.provision import _commit_install
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "new-ckpt"
+            self._write_ct2_dir(src, b"new")
+
+            # Regular file
+            file_target = root / "as-file"
+            file_target.write_bytes(b"keep-file")
+            with self.assertRaises(NotADirectoryError):
+                _commit_install(src, file_target)
+            self.assertEqual(file_target.read_bytes(), b"keep-file")
+            self.assertEqual(list(root.glob(".deng-new-as-file-*")), [])
+
+            # Symlink to directory
+            real_dir = root / "real-dir"
+            self._write_ct2_dir(real_dir, b"keep-dir")
+            link_dir = root / "link-dir"
+            link_dir.symlink_to(real_dir, target_is_directory=True)
+            with self.assertRaises(NotADirectoryError):
+                _commit_install(src, link_dir)
+            self.assertTrue(link_dir.is_symlink())
+            self.assertEqual((real_dir / "model.bin").read_bytes(), b"keep-dir")
+            self.assertEqual(list(root.glob(".deng-new-link-dir-*")), [])
+
+            # Broken symlink
+            broken_link = root / "broken-link"
+            broken_link.symlink_to(root / "missing-target")
+            with self.assertRaises(NotADirectoryError):
+                _commit_install(src, broken_link)
+            self.assertTrue(broken_link.is_symlink())
+            self.assertEqual(list(root.glob(".deng-new-broken-link-*")), [])
+
+    def test_cancel_during_staging_skips_swap_and_cleans_up(self) -> None:
+        from deng.provision import DownloadCancelled, _commit_install
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "ct2-ckb"
+            self._write_ct2_dir(target, b"old")
+            src = root / "new-ckpt"
+            self._write_ct2_dir(src, b"new")
+            checks = iter([False, True])
+
+            def should_cancel() -> bool:
+                try:
+                    return next(checks)
+                except StopIteration:
+                    return True
+
+            with self.assertRaises(DownloadCancelled):
+                _commit_install(src, target, should_cancel=should_cancel)
+            self.assertEqual((target / "model.bin").read_bytes(), b"old")
+            self.assertEqual(list(root.glob(".deng-new-ct2-ckb-*")), [])
 
     def test_delete_parent_traversal_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
