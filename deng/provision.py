@@ -325,23 +325,34 @@ def _install_lock(target: Path, should_cancel=None):
         thread_lock.release()
 
 
-def _write_swap_journal(journal_path: Path, backup_name: str) -> None:
+def _is_owned_backup_name(name: str, target_name: str) -> bool:
+    canonical = f"{target_name}.deng-old"
+    return name == canonical or bool(
+        re.fullmatch(rf"\.{re.escape(target_name)}\.deng-old-[0-9a-f]{{8}}", name)
+    )
+
+
+def _write_swap_journal(journal_path: Path, backup_names: list[str]) -> None:
+    deduped = list(dict.fromkeys(backup_names))
+    if not deduped:
+        try:
+            journal_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
     tmp = journal_path.with_name(journal_path.name + f".{uuid.uuid4().hex[:8]}.tmp")
-    tmp.write_text(backup_name, encoding="utf-8")
+    tmp.write_text("\n".join(deduped) + "\n", encoding="utf-8")
     os.replace(tmp, journal_path)
 
 
-def _read_swap_journal(journal_path: Path, target_name: str) -> str | None:
+def _read_swap_journal(journal_path: Path, target_name: str) -> list[str]:
     if journal_path.is_symlink() or not journal_path.is_file():
-        return None
+        return []
     try:
-        name = journal_path.read_text(encoding="utf-8").strip()
+        lines = journal_path.read_text(encoding="utf-8").splitlines()
     except OSError:
-        return None
-    canonical = f"{target_name}.deng-old"
-    if name == canonical or re.fullmatch(rf"\.{re.escape(target_name)}\.deng-old-[0-9a-f]{{8}}", name):
-        return name
-    return None
+        return []
+    return [n.strip() for n in lines if _is_owned_backup_name(n.strip(), target_name)]
 
 
 def _commit_install(
@@ -390,26 +401,35 @@ def _commit_install(
         with _install_lock(target, should_cancel=should_cancel):
             if cancelled():
                 raise DownloadCancelled()
-            # Only recover a backup explicitly owned by our swap journal.
-            owned_backup_name = _read_swap_journal(journal_path, target.name)
-            if owned_backup_name is not None:
-                owned_backup = target.with_name(owned_backup_name)
-                if (
-                    not target.is_symlink()
-                    and not target.exists()
-                    and not owned_backup.is_symlink()
-                    and _from_directory(owned_backup) is not None
-                ):
-                    os.rename(owned_backup, target)
-                    journal_path.unlink(missing_ok=True)
-                elif target.is_dir():
-                    if not owned_backup.is_symlink() and owned_backup.is_dir():
-                        try:
-                            shutil.rmtree(owned_backup)
-                        except OSError:
-                            pass
-                    if not owned_backup.exists():
-                        journal_path.unlink(missing_ok=True)
+            # Only recover/clean backups explicitly owned by our swap journal.
+            remaining_backups: list[str] = []
+            owned_backup_names = _read_swap_journal(journal_path, target.name)
+            if owned_backup_names:
+                for owned_name in owned_backup_names:
+                    owned_backup = target.with_name(owned_name)
+                    if owned_backup.is_symlink() or not owned_backup.exists():
+                        continue
+                    target_is_valid_dir = (
+                        not target.is_symlink()
+                        and target.is_dir()
+                        and _from_directory(target) is not None
+                    )
+                    if not target.is_symlink() and not target.exists():
+                        if _from_directory(owned_backup) is not None:
+                            os.rename(owned_backup, target)
+                            continue
+                    elif target_is_valid_dir:
+                        if owned_backup.is_dir():
+                            try:
+                                shutil.rmtree(owned_backup)
+                            except OSError:
+                                pass
+                        if not owned_backup.exists():
+                            continue
+                    # Keep tracking backups that could not be cleaned up or
+                    # while target is invalid / a symlink.
+                    remaining_backups.append(owned_name)
+                _write_swap_journal(journal_path, remaining_backups)
             if target.is_symlink() or (target.exists() and not target.is_dir()):
                 raise NotADirectoryError(
                     f"Refusing to replace non-directory checkpoint destination: {target}"
@@ -420,11 +440,11 @@ def _commit_install(
                     backup = canonical_backup
                 else:
                     backup = target.with_name(f".{target.name}.deng-old-{uuid.uuid4().hex[:8]}")
-                _write_swap_journal(journal_path, backup.name)
+                _write_swap_journal(journal_path, [*remaining_backups, backup.name])
                 try:
                     os.rename(target, backup)
                 except Exception:
-                    journal_path.unlink(missing_ok=True)
+                    _write_swap_journal(journal_path, remaining_backups)
                     raise
             swapped = False
             validated: Checkpoint | None = None
@@ -445,23 +465,21 @@ def _commit_install(
                         pass
                 if backup is not None and backup.is_dir() and not target.exists():
                     os.rename(backup, target)
-                if backup is None or not backup.exists():
-                    journal_path.unlink(missing_ok=True)
+                next_journal = (
+                    [*remaining_backups, backup.name]
+                    if backup is not None and backup.exists()
+                    else remaining_backups
+                )
+                _write_swap_journal(journal_path, next_journal)
                 raise
             # The new model is in place and validated; clean up our backup
-            # best-effort and keep the journal if removal fails so a later
-            # install can finish cleaning it up.
-            backup_removed = True
+            # best-effort and retain any unremoved backup names in the journal.
             if backup is not None and backup.is_dir():
                 try:
                     shutil.rmtree(backup)
                 except OSError:
-                    backup_removed = False
-            if backup_removed:
-                try:
-                    journal_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                    remaining_backups.append(backup.name)
+            _write_swap_journal(journal_path, remaining_backups)
             return validated
     finally:
         if staged.exists():

@@ -505,6 +505,57 @@ class CommitInstallTests(unittest.TestCase):
             self.assertFalse((root / ".ct2-ckb.deng-swap").exists())
             self.assertFalse((root / "ct2-ckb.deng-old").exists())
 
+    def test_invalid_target_does_not_discard_valid_journaled_backup(self) -> None:
+        from deng.provision import _commit_install
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "ct2-ckb"
+            target.mkdir()
+            (target / "corrupt.txt").write_text("bad", encoding="utf-8")
+            backup = root / "ct2-ckb.deng-old"
+            self._write_ct2_dir(backup, b"last-good")
+            (root / ".ct2-ckb.deng-swap").write_text("ct2-ckb.deng-old\n", encoding="utf-8")
+            src = root / "new-ckpt"
+            self._write_ct2_dir(src, b"new")
+
+            with mock.patch("deng.provision.shutil.copytree", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    _commit_install(src, target, validate_dest_root=root)
+
+            # Backup must still be intact because target was invalid.
+            self.assertTrue((backup / "model.bin").is_file())
+            self.assertEqual((backup / "model.bin").read_bytes(), b"last-good")
+
+    def test_repeated_backup_cleanup_failure_tracks_both_backups(self) -> None:
+        from deng.provision import _commit_install
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "ct2-ckb"
+            self._write_ct2_dir(target, b"v1")
+            src = root / "new-ckpt"
+            self._write_ct2_dir(src, b"v2")
+            real_rmtree = __import__("shutil").rmtree
+
+            def busy_rmtree(path, *args, **kwargs):
+                if "deng-old" in Path(path).name:
+                    raise OSError("busy")
+                return real_rmtree(path, *args, **kwargs)
+
+            with mock.patch("deng.provision.shutil.rmtree", side_effect=busy_rmtree):
+                _commit_install(src, target, validate_dest_root=root)
+                self._write_ct2_dir(src, b"v3")
+                _commit_install(src, target, validate_dest_root=root)
+
+            journal_lines = (root / ".ct2-ckb.deng-swap").read_text(encoding="utf-8").splitlines()
+            self.assertGreaterEqual(len(journal_lines), 2)
+            # Once cleanup succeeds, the next install clears every tracked backup.
+            self._write_ct2_dir(src, b"v4")
+            _commit_install(src, target, validate_dest_root=root)
+            self.assertFalse((root / ".ct2-ckb.deng-swap").exists())
+            self.assertEqual(list(root.glob("*deng-old*")), [])
+
     def test_validation_failure_rolls_back_previous_model(self) -> None:
         from deng.provision import _commit_install
 
