@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import gzip
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -288,7 +290,9 @@ def _install_lock(target: Path, should_cancel=None):
                     try:
                         msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
                         break
-                    except OSError:
+                    except OSError as exc:
+                        if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                            raise
                         if cancelled():
                             raise DownloadCancelled()
                         time.sleep(0.05)
@@ -327,16 +331,17 @@ def _write_swap_journal(journal_path: Path, backup_name: str) -> None:
     os.replace(tmp, journal_path)
 
 
-def _read_swap_journal(journal_path: Path) -> str | None:
+def _read_swap_journal(journal_path: Path, target_name: str) -> str | None:
     if journal_path.is_symlink() or not journal_path.is_file():
         return None
     try:
         name = journal_path.read_text(encoding="utf-8").strip()
     except OSError:
         return None
-    if not name or "/" in name or "\\" in name or name in (".", ".."):
-        return None
-    return name
+    canonical = f"{target_name}.deng-old"
+    if name == canonical or re.fullmatch(rf"\.{re.escape(target_name)}\.deng-old-[0-9a-f]{{8}}", name):
+        return name
+    return None
 
 
 def _commit_install(
@@ -386,7 +391,7 @@ def _commit_install(
             if cancelled():
                 raise DownloadCancelled()
             # Only recover a backup explicitly owned by our swap journal.
-            owned_backup_name = _read_swap_journal(journal_path)
+            owned_backup_name = _read_swap_journal(journal_path, target.name)
             if owned_backup_name is not None:
                 owned_backup = target.with_name(owned_backup_name)
                 if (
@@ -398,7 +403,13 @@ def _commit_install(
                     os.rename(owned_backup, target)
                     journal_path.unlink(missing_ok=True)
                 elif target.is_dir():
-                    journal_path.unlink(missing_ok=True)
+                    if not owned_backup.is_symlink() and owned_backup.is_dir():
+                        try:
+                            shutil.rmtree(owned_backup)
+                        except OSError:
+                            pass
+                    if not owned_backup.exists():
+                        journal_path.unlink(missing_ok=True)
             if target.is_symlink() or (target.exists() and not target.is_dir()):
                 raise NotADirectoryError(
                     f"Refusing to replace non-directory checkpoint destination: {target}"
@@ -415,29 +426,42 @@ def _commit_install(
                 except Exception:
                     journal_path.unlink(missing_ok=True)
                     raise
+            swapped = False
+            validated: Checkpoint | None = None
             try:
                 os.rename(staged, target)
+                swapped = True
+                # Validate while still holding the install lock and before
+                # removing the backup so a validation failure restores it.
+                if validate_dest_root is not None:
+                    validated = _from_directory(target, validate_dest_root)
+                    if validated is None:
+                        raise FileNotFoundError("Extracted checkpoint failed validation")
             except Exception:
+                if swapped and not target.is_symlink() and target.is_dir():
+                    try:
+                        os.rename(target, staged)
+                    except OSError:
+                        pass
                 if backup is not None and backup.is_dir() and not target.exists():
                     os.rename(backup, target)
-                journal_path.unlink(missing_ok=True)
+                if backup is None or not backup.exists():
+                    journal_path.unlink(missing_ok=True)
                 raise
-            # Validate while still holding the install lock so a concurrent
-            # installer cannot move target out from under our validation.
-            validated: Checkpoint | None = None
-            if validate_dest_root is not None:
-                validated = _from_directory(target, validate_dest_root)
-            # The new model is in place; clean up our backup best-effort so a
-            # cleanup OSError never reports a completed install as failed.
+            # The new model is in place and validated; clean up our backup
+            # best-effort and keep the journal if removal fails so a later
+            # install can finish cleaning it up.
+            backup_removed = True
             if backup is not None and backup.is_dir():
                 try:
                     shutil.rmtree(backup)
                 except OSError:
+                    backup_removed = False
+            if backup_removed:
+                try:
+                    journal_path.unlink(missing_ok=True)
+                except OSError:
                     pass
-            try:
-                journal_path.unlink(missing_ok=True)
-            except OSError:
-                pass
             return validated
     finally:
         if staged.exists():

@@ -498,6 +498,48 @@ class CommitInstallTests(unittest.TestCase):
 
             self.assertIsNotNone(ckpt)
             self.assertEqual((target / "model.bin").read_bytes(), b"new")
+            # Journal is kept when backup removal failed so the next install cleans it up.
+            self.assertTrue((root / ".ct2-ckb.deng-swap").is_file())
+            self.assertTrue((root / "ct2-ckb.deng-old").is_dir())
+            _commit_install(src, target, validate_dest_root=root)
+            self.assertFalse((root / ".ct2-ckb.deng-swap").exists())
+            self.assertFalse((root / "ct2-ckb.deng-old").exists())
+
+    def test_validation_failure_rolls_back_previous_model(self) -> None:
+        from deng.provision import _commit_install
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "ct2-ckb"
+            self._write_ct2_dir(target, b"old")
+            src = root / "new-ckpt"
+            self._write_ct2_dir(src, b"new")
+
+            with mock.patch("deng.provision._from_directory", return_value=None):
+                with self.assertRaises(FileNotFoundError):
+                    _commit_install(src, target, validate_dest_root=root)
+
+            self.assertEqual((target / "model.bin").read_bytes(), b"old")
+            self.assertFalse((root / "ct2-ckb.deng-old").exists())
+            self.assertFalse((root / ".ct2-ckb.deng-swap").exists())
+            self.assertEqual(list(root.glob(".deng-new-ct2-ckb-*")), [])
+
+    def test_journal_pointing_to_unrelated_model_is_ignored(self) -> None:
+        from deng.provision import _commit_install
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "ct2-ckb"
+            other = root / "other-model"
+            self._write_ct2_dir(other, b"do-not-touch")
+            (root / ".ct2-ckb.deng-swap").write_text("other-model", encoding="utf-8")
+            src = root / "new-ckpt"
+            self._write_ct2_dir(src, b"new")
+
+            _commit_install(src, target, validate_dest_root=root)
+
+            self.assertEqual((target / "model.bin").read_bytes(), b"new")
+            self.assertEqual((other / "model.bin").read_bytes(), b"do-not-touch")
 
     def test_failed_second_rename_rolls_back_previous_model(self) -> None:
         from deng.provision import _commit_install
