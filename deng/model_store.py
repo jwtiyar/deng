@@ -174,6 +174,51 @@ def _safe_zip_member(member: zipfile.ZipInfo, root: Path) -> Path:
     return target
 
 
+MAX_ZIP_EXTRACT_BYTES = 2 * (1 << 30)  # 2 GiB total uncompressed limit
+
+
+def safe_extract_zip(
+    zip_path: Path,
+    dest_dir: Path,
+    *,
+    should_cancel=None,
+    cancel_exc=None,
+    max_bytes: int = MAX_ZIP_EXTRACT_BYTES,
+) -> None:
+    """Extract a ZIP archive safely, blocking traversal, symlinks, and bombs."""
+    dest_resolved = Path(dest_dir).resolve()
+    total_written = 0
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for member in zf.infolist():
+                if should_cancel is not None and should_cancel():
+                    if cancel_exc is not None:
+                        raise cancel_exc()
+                    raise ModelStoreError("ZIP extraction cancelled.")
+                target = _safe_zip_member(member, dest_resolved)
+                if member.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(member, "r") as src_fh, target.open("wb") as dst_fh:
+                    while True:
+                        if should_cancel is not None and should_cancel():
+                            if cancel_exc is not None:
+                                raise cancel_exc()
+                            raise ModelStoreError("ZIP extraction cancelled.")
+                        chunk = src_fh.read(1 << 20)
+                        if not chunk:
+                            break
+                        total_written += len(chunk)
+                        if total_written > max_bytes:
+                            raise ModelStoreError(
+                                f"ZIP archive exceeds maximum uncompressed size ({max_bytes} bytes)."
+                            )
+                        dst_fh.write(chunk)
+    except zipfile.BadZipFile as exc:
+        raise ModelStoreError("Selected file is not a valid ZIP archive.") from exc
+
+
 def import_ct2_zip(src_zip: Path, dest_root: Path) -> ModelEntry:
     """Safely extract and import a CTranslate2 checkpoint from a ZIP archive."""
     zip_path = Path(src_zip).expanduser()
@@ -186,18 +231,7 @@ def import_ct2_zip(src_zip: Path, dest_root: Path) -> ModelEntry:
 
     staging = Path(tempfile.mkdtemp(prefix=".deng-zip-", dir=dest_root))
     try:
-        try:
-            with zipfile.ZipFile(zip_path, "r") as zf:
-                for member in zf.infolist():
-                    target = _safe_zip_member(member, staging.resolve())
-                    if member.is_dir():
-                        target.mkdir(parents=True, exist_ok=True)
-                        continue
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    with zf.open(member, "r") as src_fh, target.open("wb") as dst_fh:
-                        shutil.copyfileobj(src_fh, dst_fh)
-        except zipfile.BadZipFile as exc:
-            raise ModelStoreError("Selected file is not a valid ZIP archive.") from exc
+        safe_extract_zip(zip_path, staging)
 
         # Allow either root-level checkpoint files or a single nested folder.
         if _from_directory(staging) is not None:
@@ -365,7 +399,10 @@ def delete_managed_model(
     if entry.format == "ct2":
         if not raw_target.is_dir():
             raise ModelStoreError(f"Model entry is not a folder anymore; refusing to delete: {entry.path}")
-        if not all((raw_target / fname).is_file() for fname in ("config.json", "model.bin", "vocabulary.json")):
+        if not all(
+            not (raw_target / fname).is_symlink() and (raw_target / fname).is_file()
+            for fname in _REQUIRED_FILES
+        ):
             raise ModelStoreError(
                 f"Model folder is no longer a valid CTranslate2 checkpoint; refusing to delete: {entry.path}"
             )

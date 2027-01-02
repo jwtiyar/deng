@@ -12,13 +12,14 @@ import sys
 import tempfile
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from .model_store import validate_tzf_file
+from .model_store import safe_extract_zip, validate_tzf_file
 from .models import Checkpoint, _from_directory
 
 DEFAULT_MODEL_URL = (
@@ -211,6 +212,26 @@ class DownloadCancelled(Exception):
 
 _READ_CHUNK = 1 << 16  # 64 KiB keeps cancellation checks frequent
 _READ_TIMEOUT = 15.0  # seconds the socket may stall before the download aborts
+MAX_DOWNLOAD_BYTES = 1 << 30  # 1 GiB cap on streamed HTTP model downloads
+MAX_TZF_UNPACK_BYTES = 256 * (1 << 20)  # 256 MiB cap on decompressed .tzf files
+
+
+def _validate_download_url(url: str, *, allow_local: bool = True) -> None:
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    if scheme == "https":
+        return
+    if scheme == "http" and os.environ.get("DENG_ALLOW_HTTP_MODEL_URL") == "1":
+        return
+    if allow_local and scheme == "file" and os.environ.get("DENG_ALLOW_LOCAL_MODEL_URL") == "1":
+        return
+    raise ValueError(f"Refusing non-HTTPS model download URL: {url}")
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+        _validate_download_url(newurl, allow_local=False)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _read_chunk(response, cancelled):
@@ -242,7 +263,11 @@ def _open_response(url, cancelled):
     """
     if cancelled():
         raise DownloadCancelled()
+    _validate_download_url(url)
     try:
+        if urllib.request.urlopen.__module__ == "urllib.request":
+            opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
+            return opener.open(url, timeout=_READ_TIMEOUT)
         return urllib.request.urlopen(url, timeout=_READ_TIMEOUT)
     except urllib.error.URLError as exc:
         # urlopen wraps socket timeouts in URLError; a pending cancel must
@@ -558,6 +583,10 @@ def download_model(
                         break
                     out.write(chunk)
                     downloaded += len(chunk)
+                    if downloaded > MAX_DOWNLOAD_BYTES:
+                        raise ValueError(
+                            f"Model download exceeds maximum size ({MAX_DOWNLOAD_BYTES} bytes)."
+                        )
                     if total:
                         throttled(0.9 * downloaded / total, "Downloading Sorani ASR model")
         throttled(0.92, "Extracting model")
@@ -565,11 +594,12 @@ def download_model(
             raise DownloadCancelled()
         extract_dir = Path(tmp) / "extracted"
         extract_dir.mkdir()
-        with zipfile.ZipFile(archive) as bundle:
-            for member in bundle.infolist():
-                if cancelled():
-                    raise DownloadCancelled()
-                bundle.extract(member, extract_dir)
+        safe_extract_zip(
+            archive,
+            extract_dir,
+            should_cancel=cancelled,
+            cancel_exc=DownloadCancelled,
+        )
 
         candidates = [
             path
@@ -649,6 +679,10 @@ def download_tzf_model(
                         head = (head + chunk)[:2]
                     out.write(chunk)
                     downloaded += len(chunk)
+                    if downloaded > MAX_DOWNLOAD_BYTES:
+                        raise ValueError(
+                            f"TinyASR download exceeds maximum size ({MAX_DOWNLOAD_BYTES} bytes)."
+                        )
                     if total:
                         report(0.9 * downloaded / total, "Downloading TinyASR model")
         if head == b"\x1f\x8b":
@@ -661,6 +695,7 @@ def download_tzf_model(
             os.close(fd2)
             unpacked = Path(out_name)
             try:
+                unpacked_bytes = 0
                 with gzip.open(tmp_path, "rb") as src, unpacked.open("wb") as out:
                     while True:
                         if cancelled():
@@ -668,6 +703,11 @@ def download_tzf_model(
                         chunk = src.read(1 << 20)
                         if not chunk:
                             break
+                        unpacked_bytes += len(chunk)
+                        if unpacked_bytes > MAX_TZF_UNPACK_BYTES:
+                            raise ValueError(
+                                f"Unpacked TinyASR model exceeds maximum size ({MAX_TZF_UNPACK_BYTES} bytes)."
+                            )
                         out.write(chunk)
                 tmp_path.unlink()
                 candidate = unpacked

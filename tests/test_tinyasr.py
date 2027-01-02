@@ -148,11 +148,12 @@ def test_download_tzf_model_gunzips_atomically(tmp_path: Path) -> None:
     models_dir = tmp_path / "models"
     dest = models_dir / "tinyasr-ku" / "ku.tzf"
     events = []
-    result = download_tzf_model(
-        gz_path.as_uri(),
-        dest,
-        progress=lambda frac, msg: events.append((frac, msg)),
-    )
+    with patch.dict("os.environ", {"DENG_ALLOW_LOCAL_MODEL_URL": "1"}):
+        result = download_tzf_model(
+            gz_path.as_uri(),
+            dest,
+            progress=lambda frac, msg: events.append((frac, msg)),
+        )
 
     assert result == dest
     assert dest.read_bytes() == payload
@@ -170,14 +171,15 @@ def test_download_tzf_model_handles_plain_tzf_and_rejects_bad_files(
 
     models_dir = tmp_path / "models"
     dest = models_dir / "tinyasr-ku" / "ckb-short.tzf"
-    download_tzf_model(plain.as_uri(), dest)
-    assert dest.read_bytes() == payload
+    with patch.dict("os.environ", {"DENG_ALLOW_LOCAL_MODEL_URL": "1"}):
+        download_tzf_model(plain.as_uri(), dest)
+        assert dest.read_bytes() == payload
 
-    bad = tmp_path / "bad.tzf.gz"
-    bad.write_bytes(gzip.compress(b"NOT-A-TZF-MODEL"))
-    bad_dest = models_dir / "tinyasr-ku" / "bad.tzf"
-    with pytest.raises(ModelStoreError):
-        download_tzf_model(bad.as_uri(), bad_dest)
+        bad = tmp_path / "bad.tzf.gz"
+        bad.write_bytes(gzip.compress(b"NOT-A-TZF-MODEL"))
+        bad_dest = models_dir / "tinyasr-ku" / "bad.tzf"
+        with pytest.raises(ModelStoreError):
+            download_tzf_model(bad.as_uri(), bad_dest)
     assert not bad_dest.exists()
     assert not [p for p in bad_dest.parent.iterdir() if p.name.startswith(".deng-")]
 

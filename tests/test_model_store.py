@@ -533,6 +533,42 @@ class CommitInstallTests(unittest.TestCase):
 
             self.assertEqual((target / "model.bin").read_bytes(), b"newer")
 
+    def test_safe_extract_zip_enforces_size_cap_and_rejects_symlinks(self) -> None:
+        from deng.model_store import ModelStoreError, safe_extract_zip
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Symlink member rejected
+            sym_zip = root / "sym.zip"
+            with zipfile.ZipFile(sym_zip, "w") as zf:
+                info = zipfile.ZipInfo("evil-link")
+                info.external_attr = 0o120777 << 16
+                zf.writestr(info, "/etc/passwd")
+            with self.assertRaises(ModelStoreError):
+                safe_extract_zip(sym_zip, root / "out1")
+
+            # Size cap enforced
+            big_zip = root / "big.zip"
+            with zipfile.ZipFile(big_zip, "w") as zf:
+                zf.writestr("a.bin", b"x" * 2048)
+            with self.assertRaises(ModelStoreError):
+                safe_extract_zip(big_zip, root / "out2", max_bytes=1024)
+
+    def test_validate_download_url_blocks_http_and_file_by_default(self) -> None:
+        from deng.provision import _HttpsOnlyRedirectHandler, _validate_download_url
+
+        _validate_download_url("https://huggingface.co/jwtiyar/tinyasr-ckb/resolve/main/ku.tzf.gz")
+        with self.assertRaises(ValueError):
+            _validate_download_url("http://example.com/model.zip")
+        with self.assertRaises(ValueError):
+            _validate_download_url("file:///etc/passwd")
+        handler = _HttpsOnlyRedirectHandler()
+        with self.assertRaises(ValueError):
+            handler.redirect_request(None, None, 302, "Found", {}, "http://evil.example/model.zip")
+        with mock.patch.dict(os.environ, {"DENG_ALLOW_LOCAL_MODEL_URL": "1"}):
+            with self.assertRaises(ValueError):
+                handler.redirect_request(None, None, 302, "Found", {}, "file:///etc/passwd")
+
     def test_invalid_target_does_not_discard_valid_journaled_backup(self) -> None:
         from deng.provision import _commit_install
 

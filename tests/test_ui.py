@@ -1005,7 +1005,7 @@ class ProvisionCancelTests(unittest.TestCase):
             dest.parent.mkdir(parents=True)
             with self.assertRaises(DownloadCancelled):
                 download_tzf_model(
-                    "http://example/ku.tzf",
+                    "https://example/ku.tzf",
                     dest,
                     progress=lambda frac, msg: None,
                     should_cancel=lambda: next(checks),
@@ -1046,7 +1046,7 @@ class ProvisionCancelTests(unittest.TestCase):
             dest.parent.mkdir(parents=True)
             with self.assertRaises(DownloadCancelled):
                 download_tzf_model(
-                    "http://example/ku.tzf",
+                    "https://example/ku.tzf",
                     dest,
                     progress=lambda frac, msg: None,
                     should_cancel=lambda: cancel_flag[0],
@@ -1087,7 +1087,7 @@ class ProvisionCancelTests(unittest.TestCase):
             # cancellation, not a generic timeout error.
             with self.assertRaises(DownloadCancelled):
                 download_tzf_model(
-                    "http://example/ku.tzf",
+                    "https://example/ku.tzf",
                     dest,
                     progress=lambda frac, msg: None,
                     should_cancel=lambda: cancel_flag[0],
@@ -1103,7 +1103,7 @@ class ProvisionCancelTests(unittest.TestCase):
             dest.parent.mkdir(parents=True)
             with self.assertRaises(DownloadCancelled):
                 download_tzf_model(
-                    "http://example/ku.tzf",
+                    "https://example/ku.tzf",
                     dest,
                     progress=lambda frac, msg: None,
                     should_cancel=lambda: True,
@@ -1128,7 +1128,7 @@ class ProvisionCancelTests(unittest.TestCase):
             dest.parent.mkdir(parents=True)
             with self.assertRaises(DownloadCancelled):
                 download_tzf_model(
-                    "http://example/ku.tzf",
+                    "https://example/ku.tzf",
                     dest,
                     progress=lambda frac, msg: None,
                     should_cancel=should_cancel,
@@ -1164,7 +1164,7 @@ class ProvisionCancelTests(unittest.TestCase):
             dest.parent.mkdir(parents=True)
             with self.assertRaises(DownloadCancelled):
                 download_tzf_model(
-                    "http://example/ku.tzf",
+                    "https://example/ku.tzf",
                     dest,
                     progress=lambda frac, msg: None,
                     should_cancel=lambda: cancel_flag[0],
@@ -1189,7 +1189,7 @@ class ProvisionCancelTests(unittest.TestCase):
             dest.parent.mkdir(parents=True)
             with self.assertRaises(DownloadCancelled):
                 download_tzf_model(
-                    "http://example/ku.tzf",
+                    "https://example/ku.tzf",
                     dest,
                     progress=lambda frac, msg: None,
                     should_cancel=should_cancel,
@@ -1223,7 +1223,7 @@ class ProvisionCancelTests(unittest.TestCase):
             dest = Path(tmp) / "models" / "tinyasr-ku" / "ku.tzf"
             dest.parent.mkdir(parents=True)
             result = download_tzf_model(
-                "http://example/ku.tzf",
+                "https://example/ku.tzf",
                 dest,
                 progress=lambda frac, msg: None,
             )
