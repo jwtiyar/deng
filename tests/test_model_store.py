@@ -405,6 +405,7 @@ class CommitInstallTests(unittest.TestCase):
             # Simulate a swap interrupted between the two renames: the
             # previous valid checkpoint is only in the backup, target is gone.
             os.rename(target, root / "ct2-ckb.deng-old")
+            (root / ".ct2-ckb.deng-swap").write_text("ct2-ckb.deng-old", encoding="utf-8")
             unrelated_stage = root / ".deng-new-other"
             unrelated_stage.mkdir()
             (unrelated_stage / "keep.txt").write_text("keep", encoding="utf-8")
@@ -434,6 +435,69 @@ class CommitInstallTests(unittest.TestCase):
             self.assertEqual((target / "model.bin").read_bytes(), b"new")
             self.assertTrue((unrelated_old / "notes.txt").is_file())
             self.assertEqual(list(root.glob(".ct2-ckb.deng-old-*")), [])
+
+    def test_valid_unrelated_deng_old_without_journal_is_preserved(self) -> None:
+        from deng.provision import _commit_install
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "ct2-ckb"
+            unrelated_old = root / "ct2-ckb.deng-old"
+            self._write_ct2_dir(unrelated_old, b"unrelated-valid")
+            src = root / "new-ckpt"
+            self._write_ct2_dir(src, b"new")
+            _commit_install(src, target)
+            self.assertEqual((target / "model.bin").read_bytes(), b"new")
+            self.assertEqual((unrelated_old / "model.bin").read_bytes(), b"unrelated-valid")
+
+    def test_lock_acquisition_observes_cancel(self) -> None:
+        import threading
+
+        from deng.provision import DownloadCancelled, _install_lock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "ct2-ckb"
+            target.mkdir()
+            held = threading.Event()
+            release = threading.Event()
+            cancel = threading.Event()
+
+            def holder() -> None:
+                with _install_lock(target):
+                    held.set()
+                    release.wait(timeout=5)
+
+            t = threading.Thread(target=holder)
+            t.start()
+            self.addCleanup(release.set)
+            self.addCleanup(lambda: t.join(timeout=5))
+            self.assertTrue(held.wait(timeout=5))
+            cancel.set()
+            with self.assertRaises(DownloadCancelled):
+                with _install_lock(target, should_cancel=cancel.is_set):
+                    self.fail("should not have acquired contended lock after cancel")
+
+    def test_backup_cleanup_oserror_does_not_fail_completed_install(self) -> None:
+        from deng.provision import _commit_install
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "ct2-ckb"
+            self._write_ct2_dir(target, b"old")
+            src = root / "new-ckpt"
+            self._write_ct2_dir(src, b"new")
+            real_rmtree = __import__("shutil").rmtree
+
+            def flaky_rmtree(path, *args, **kwargs):
+                if Path(path).name.startswith("ct2-ckb.deng-old"):
+                    raise OSError("simulated busy backup")
+                return real_rmtree(path, *args, **kwargs)
+
+            with mock.patch("deng.provision.shutil.rmtree", side_effect=flaky_rmtree):
+                ckpt = _commit_install(src, target, validate_dest_root=root)
+
+            self.assertIsNotNone(ckpt)
+            self.assertEqual((target / "model.bin").read_bytes(), b"new")
 
     def test_failed_second_rename_rolls_back_previous_model(self) -> None:
         from deng.provision import _commit_install

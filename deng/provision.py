@@ -259,13 +259,21 @@ _INSTALL_LOCKS: dict[Path, threading.Lock] = {}
 
 
 @contextlib.contextmanager
-def _install_lock(target: Path):
+def _install_lock(target: Path, should_cancel=None):
     """Serialize installs targeting the same checkpoint path across threads and processes."""
+    import time
+
+    def cancelled() -> bool:
+        return should_cancel is not None and should_cancel()
+
     key = target.expanduser().resolve()
     with _INSTALL_LOCKS_GUARD:
         thread_lock = _INSTALL_LOCKS.setdefault(key, threading.Lock())
+    while not thread_lock.acquire(timeout=0.05):
+        if cancelled():
+            raise DownloadCancelled()
     lock_path = target.with_name(f".{target.name}.deng.lock")
-    with thread_lock:
+    try:
         lock_file = lock_path.open("a+b")
         try:
             if os.name == "nt":
@@ -276,11 +284,25 @@ def _install_lock(target: Path):
                     lock_file.write(b"\x00")
                     lock_file.flush()
                     lock_file.seek(0)
-                msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+                while True:
+                    try:
+                        msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if cancelled():
+                            raise DownloadCancelled()
+                        time.sleep(0.05)
             else:
                 import fcntl
 
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                while True:
+                    try:
+                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if cancelled():
+                            raise DownloadCancelled()
+                        time.sleep(0.05)
             try:
                 yield
             finally:
@@ -295,17 +317,43 @@ def _install_lock(target: Path):
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
         finally:
             lock_file.close()
+    finally:
+        thread_lock.release()
 
 
-def _commit_install(source: Path, target: Path, should_cancel=None) -> None:
+def _write_swap_journal(journal_path: Path, backup_name: str) -> None:
+    tmp = journal_path.with_name(journal_path.name + f".{uuid.uuid4().hex[:8]}.tmp")
+    tmp.write_text(backup_name, encoding="utf-8")
+    os.replace(tmp, journal_path)
+
+
+def _read_swap_journal(journal_path: Path) -> str | None:
+    if journal_path.is_symlink() or not journal_path.is_file():
+        return None
+    try:
+        name = journal_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not name or "/" in name or "\\" in name or name in (".", ".."):
+        return None
+    return name
+
+
+def _commit_install(
+    source: Path,
+    target: Path,
+    should_cancel=None,
+    *,
+    validate_dest_root: Path | None = None,
+) -> Checkpoint | None:
     """Install a checkpoint at target without ever losing the previous one.
 
     The new model is staged on the destination filesystem and swapped in
-    with atomic renames: the previous model is renamed aside first, staged
-    data is renamed into place, and the backup is removed only once the
-    new model is installed. A previous swap interrupted between the two
-    renames is recovered first when the canonical backup holds a valid
-    checkpoint - never discard or overwrite unrelated siblings.
+    with atomic renames: the previous model is renamed aside first (with a
+    journal file recording ownership), staged data is renamed into place,
+    and the backup is removed only once the new model is installed. A
+    previous swap interrupted between the two renames is recovered only
+    when the journal confirms we own the backup.
     """
 
     def cancelled() -> bool:
@@ -327,24 +375,30 @@ def _commit_install(source: Path, target: Path, should_cancel=None) -> None:
         raise DownloadCancelled()
 
     canonical_backup = target.with_name(target.name + ".deng-old")
+    journal_path = target.with_name(f".{target.name}.deng-swap")
     staged = Path(tempfile.mkdtemp(prefix=f".deng-new-{target.name}-", dir=target.parent))
     try:
         copy_fn = _copy_file if should_cancel is not None else shutil.copy2
         shutil.copytree(source, staged, dirs_exist_ok=True, copy_function=copy_fn)
         if cancelled():
             raise DownloadCancelled()
-        with _install_lock(target):
+        with _install_lock(target, should_cancel=should_cancel):
             if cancelled():
                 raise DownloadCancelled()
-            if (
-                not target.is_symlink()
-                and not target.exists()
-                and not canonical_backup.is_symlink()
-                and _from_directory(canonical_backup) is not None
-            ):
-                # Interrupted mid-swap: recover the previous model before anything
-                # else touches the destination.
-                os.rename(canonical_backup, target)
+            # Only recover a backup explicitly owned by our swap journal.
+            owned_backup_name = _read_swap_journal(journal_path)
+            if owned_backup_name is not None:
+                owned_backup = target.with_name(owned_backup_name)
+                if (
+                    not target.is_symlink()
+                    and not target.exists()
+                    and not owned_backup.is_symlink()
+                    and _from_directory(owned_backup) is not None
+                ):
+                    os.rename(owned_backup, target)
+                    journal_path.unlink(missing_ok=True)
+                elif target.is_dir():
+                    journal_path.unlink(missing_ok=True)
             if target.is_symlink() or (target.exists() and not target.is_dir()):
                 raise NotADirectoryError(
                     f"Refusing to replace non-directory checkpoint destination: {target}"
@@ -355,19 +409,42 @@ def _commit_install(source: Path, target: Path, should_cancel=None) -> None:
                     backup = canonical_backup
                 else:
                     backup = target.with_name(f".{target.name}.deng-old-{uuid.uuid4().hex[:8]}")
-                os.rename(target, backup)
+                _write_swap_journal(journal_path, backup.name)
+                try:
+                    os.rename(target, backup)
+                except Exception:
+                    journal_path.unlink(missing_ok=True)
+                    raise
             try:
                 os.rename(staged, target)
             except Exception:
                 if backup is not None and backup.is_dir() and not target.exists():
                     os.rename(backup, target)
+                journal_path.unlink(missing_ok=True)
                 raise
-            # The new model is in place; our backup can go.
+            # Validate while still holding the install lock so a concurrent
+            # installer cannot move target out from under our validation.
+            validated: Checkpoint | None = None
+            if validate_dest_root is not None:
+                validated = _from_directory(target, validate_dest_root)
+            # The new model is in place; clean up our backup best-effort so a
+            # cleanup OSError never reports a completed install as failed.
             if backup is not None and backup.is_dir():
-                shutil.rmtree(backup)
+                try:
+                    shutil.rmtree(backup)
+                except OSError:
+                    pass
+            try:
+                journal_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return validated
     finally:
         if staged.exists():
-            shutil.rmtree(staged)
+            try:
+                shutil.rmtree(staged)
+            except OSError:
+                pass
 
 
 def download_model(
@@ -429,8 +506,12 @@ def download_model(
                 if cancelled():
                     raise DownloadCancelled()
                 target = dest_root / "ct2-ckb"
-                _commit_install(extract_dir, target, should_cancel=should_cancel)
-                checkpoint = _from_directory(target, dest_root)
+                checkpoint = _commit_install(
+                    extract_dir,
+                    target,
+                    should_cancel=should_cancel,
+                    validate_dest_root=dest_root,
+                )
                 assert checkpoint is not None
                 throttled(1.0, "Model ready")
                 return checkpoint
@@ -441,8 +522,12 @@ def download_model(
         if cancelled():
             raise DownloadCancelled()
         target = dest_root / source.name
-        _commit_install(source, target, should_cancel=should_cancel)
-        checkpoint = _from_directory(target, dest_root)
+        checkpoint = _commit_install(
+            source,
+            target,
+            should_cancel=should_cancel,
+            validate_dest_root=dest_root,
+        )
         if checkpoint is None:
             raise FileNotFoundError("Extracted checkpoint failed validation")
         throttled(1.0, "Model ready")
