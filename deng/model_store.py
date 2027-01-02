@@ -381,6 +381,49 @@ def list_models(models_dir: Path, asr_root: Path | None = None) -> list[ModelEnt
     return result
 
 
+def can_delete(
+    entry: ModelEntry,
+    models_dir: Path,
+    active_path: Path | None = None,
+) -> bool:
+    """Return True when entry satisfies all deletion eligibility rules."""
+    if ".." in Path(str(models_dir)).parts or ".." in Path(str(entry.path)).parts:
+        return False
+    raw_root = Path(os.path.abspath(os.path.expanduser(str(models_dir))))
+    raw_target = Path(os.path.abspath(os.path.expanduser(str(entry.path))))
+    if raw_target.is_symlink() or (hasattr(raw_target, "is_junction") and raw_target.is_junction()):
+        return False
+    resolved_root = raw_root.resolve()
+    relative: Path | None = None
+    walk_root = raw_root
+    for candidate_root in (raw_root, resolved_root):
+        try:
+            relative = raw_target.relative_to(candidate_root)
+            walk_root = candidate_root
+            break
+        except ValueError:
+            continue
+    if relative is None or not relative.parts:
+        return False
+    probe = walk_root
+    for part in relative.parts[:-1]:
+        probe = probe / part
+        if probe.is_symlink() or (hasattr(probe, "is_junction") and probe.is_junction()):
+            return False
+    resolved_target = raw_target.resolve()
+    if resolved_target == resolved_root or not resolved_target.is_relative_to(resolved_root):
+        return False
+    if active_path is not None:
+        resolved_active = Path(active_path).expanduser().resolve()
+        if (
+            resolved_active == resolved_target
+            or resolved_target in resolved_active.parents
+            or resolved_active in resolved_target.parents
+        ):
+            return False
+    return True
+
+
 def delete_managed_model(
     entry: ModelEntry,
     models_dir: Path,

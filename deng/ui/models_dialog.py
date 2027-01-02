@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..model_store import ModelEntry, format_size
+from ..model_store import ModelEntry, can_delete, format_size
 from ..provision import (
     MODEL_CATALOG,
     DownloadCancelled,
@@ -603,16 +603,9 @@ class ModelsDialog(QDialog):
             self.btn_delete.setEnabled(False)
             return
         entry_path = entry.path.expanduser().resolve()
-        models_root = self._models_dir.expanduser().resolve()
         is_active = self._active_path is not None and entry_path == self._active_path
-        conflicts_with_active = self._active_path is not None and (
-            is_active
-            or entry_path in self._active_path.parents
-            or self._active_path in entry_path.parents
-        )
-        in_store = entry_path != models_root and entry_path.is_relative_to(models_root)
         self.btn_use.setEnabled(not is_active)
-        self.btn_delete.setEnabled(in_store and not conflicts_with_active)
+        self.btn_delete.setEnabled(can_delete(entry, self._models_dir, self._active_path))
 
     def _set_status(self, message: str) -> None:
         self.status_label.setText(message)
